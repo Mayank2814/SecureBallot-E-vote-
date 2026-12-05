@@ -1,41 +1,110 @@
-# SecureBallot
+# SecureBallot 🗳️
 
-An academic electronic voting platform built with React, Vite, Tailwind CSS, Node.js, Express, MongoDB (replica set `rs0`), and an independent C++11 (`MinGW G++ 6.3.0`) `SHA256-v1` integrity verification module.
+A web-based electronic voting system built to make election management and voting more secure, transparent, and easy to manage.
 
-> **Disclaimer:** SecureBallot is an academic prototype developed for educational purposes. It is **not** a certified election system for government or production use.
+SecureBallot allows administrators to create elections, voters to cast votes, and authenticated users to view published election results.
 
-## Key Features
+## Features
 
-- **Role-Based Authentication:** `bcrypt` password hashing, `HttpOnly` JWT cookies, brute-force rate limiting, and separate Admin & Voter portals.
-- **Admin Election Management:** Create, edit, schedule, publish, complete, and cancel elections; manage candidates (locked once voting begins); assign voter eligibility.
-- **Voter Discovery & Secure Voting:** Eligible-only election discovery, atomic ballot submission via MongoDB multi-document transactions, one-vote-per-voter enforcement, and privacy-preserving receipts.
-- **Privacy-Aware Architecture:** `VoterParticipation` tracks *who* voted without `candidateId`; `Ballot` stores *what* was chosen without `voterId` or PII.
-- **SHA256-v1 Hash-Chain & C++ Verifier:** Every ballot is cryptographically chained per election and independently verifiable offline via `cpp-integrity/build/ballot-verifier.exe`.
-- **Election Results Dashboard (`/results`):** Integrity-verified aggregate tallies, winner/tie detection, and responsive charts accessible to all authenticated users after finalization.
+- User registration and login with role-based access.
+- Admin dashboard for managing elections and candidates.
+- Voter eligibility verification.
+- Secure voting with duplicate vote prevention.
+- Anonymous ballot storage.
+- SHA-256 hash chain for ballot integrity.
+- Independent ballot verification using C++.
+- Audit logging.
+- Election results dashboard with charts and winner details.
+
+## Tech Stack
+
+| Frontend | Backend | Database | Other |
+|---|---|---|---|
+| React.js | Node.js | MongoDB | C++ |
+| Tailwind CSS | Express.js | Mongoose | SHA-256 |
+| Axios | JWT | | Recharts |
+| React Router | bcrypt | | Vite |
 
 ## Project Structure
 
-- `client/` — React + Vite + Tailwind CSS frontend
-- `server/` — Node.js + Express + MongoDB (Mongoose) backend API
-- `cpp-integrity/` — Standalone C++11 SHA-256 integrity verifier (`MinGW G++ 6.3.0`)
-- `docs/` — Architecture, security, testing, user, demo, and final project reports
+```text
+SecureBallot/
+├── client/          # React frontend
+├── server/          # Express backend
+├── cpp-integrity/   # C++ ballot verifier
+├── docs/            # Project documentation
+├── README.md
+└── .gitignore
+```
 
-## Quick Start (Windows PowerShell)
+## Getting Started
 
-1. Ensure MongoDB 9.0.8 is running as replica set `rs0` on `localhost:27017`.
-2. Seed the development admin (once):
-   ```powershell
-   cd server
-   npm run seed:admin
-   ```
-3. Start the backend:
-   ```powershell
-   cd server
-   npm run dev
-   ```
-4. Start the frontend:
-   ```powershell
-   cd client
-   npm run dev
-   ```
-5. Open `http://localhost:5173`.
+**1. Clone the repository**
+
+```bash
+git clone https://github.com/Mayank2814/SolveSphere.git
+cd SolveSphere
+```
+
+**2. Install backend dependencies**
+
+```bash
+cd server
+npm install
+```
+
+**3. Install frontend dependencies**
+
+```bash
+cd ../client
+npm install
+```
+
+**4. Configure environment variables**
+
+Create a `.env` file inside the `server` directory:
+
+```env
+PORT=5000
+NODE_ENV=development
+MONGODB_URI=mongodb://localhost:27017/secureballot?replicaSet=rs0
+JWT_SECRET=your_secret_key
+JWT_EXPIRES_IN=1d
+CLIENT_URL=http://localhost:5173
+```
+
+Configure the frontend API URL according to your Axios configuration.
+
+**5. Run the application**
+
+Backend:
+
+```bash
+cd server
+npm run dev
+```
+
+Frontend (in another terminal):
+
+```bash
+cd client
+npm run dev
+```
+
+Open `http://localhost:5173` in your browser.
+
+## Ballot Integrity
+
+SecureBallot uses a SHA-256-based hash chain to verify ballot record integrity.
+
+Each ballot is linked to the previous record through its hash. A separate C++ program verifies the exported ballot records and detects modifications or inconsistencies.
+
+MongoDB transactions are used to maintain consistency during vote submission.
+
+## Results Dashboard
+
+The `/results` page allows authenticated admins, voters, and candidates to view published election results.
+
+It includes candidate-wise vote counts, percentage distribution, charts, and winner information.
+
+Results are published after election finalization and integrity verification.
