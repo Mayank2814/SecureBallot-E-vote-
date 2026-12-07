@@ -3,18 +3,9 @@ require('dotenv').config();
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const mongoose = require('mongoose');
 
 const app = require('../src/app');
-const User = require('../src/models/User');
-const Election = require('../src/models/Election');
-const Candidate = require('../src/models/Candidate');
-const VoterEligibility = require('../src/models/VoterEligibility');
-const VoterParticipation = require('../src/models/VoterParticipation');
-const Ballot = require('../src/models/Ballot');
-const ElectionCounter = require('../src/models/ElectionCounter');
-const IntegrityCheckpoint = require('../src/models/IntegrityCheckpoint');
-const AuditLog = require('../src/models/AuditLog');
+const { prisma } = require('../src/config/prisma');
 
 let server;
 let baseUrl;
@@ -49,7 +40,7 @@ async function request(reqPath, { method = 'GET', body, cookie } = {}) {
 }
 
 test.before(async () => {
-  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
+  await prisma.$connect();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -62,25 +53,27 @@ test.before(async () => {
 
 test.after(async () => {
   if (createdElectionIds.length > 0) {
-    await IntegrityCheckpoint.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Ballot.deleteMany({ electionId: { $in: createdElectionIds } });
-    await ElectionCounter.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterParticipation.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterEligibility.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Candidate.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Election.deleteMany({ _id: { $in: createdElectionIds } });
-    await AuditLog.deleteMany({ entityId: { $in: createdElectionIds } });
+    await prisma.integrityCheckpoint.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.ballot.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.electionCounter.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterParticipation.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterEligibility.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.candidate.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.election.deleteMany({ where: { id: { in: createdElectionIds } } });
+    await prisma.auditLog.deleteMany({ where: { entityId: { in: createdElectionIds } } });
   }
   if (createdUserIds.length > 0) {
-    await AuditLog.deleteMany({
-      $or: [{ actorId: { $in: createdUserIds } }, { entityId: { $in: createdUserIds } }],
+    await prisma.auditLog.deleteMany({
+      where: {
+        OR: [{ actorId: { in: createdUserIds } }, { entityId: { in: createdUserIds } }],
+      },
     });
-    await User.deleteMany({ _id: { $in: createdUserIds } });
+    await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
   }
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await mongoose.connection.close();
+  await prisma.$disconnect();
 });
 
 test('Milestone 12 Election Results Dashboard & Integrity Finalization Scenarios', async (t) => {
@@ -97,9 +90,9 @@ test('Milestone 12 Election Results Dashboard & Integrity Finalization Scenarios
       })
     )
   );
-  const v1Id = new mongoose.Types.ObjectId(r1.data.user.id);
-  const v2Id = new mongoose.Types.ObjectId(r2.data.user.id);
-  const v3Id = new mongoose.Types.ObjectId(r3.data.user.id);
+  const v1Id = r1.data.user.id;
+  const v2Id = r2.data.user.id;
+  const v3Id = r3.data.user.id;
   createdUserIds.push(v1Id, v2Id, v3Id);
 
   const [l1, l2, l3, lAdmin] = await Promise.all([
@@ -116,134 +109,102 @@ test('Milestone 12 Election Results Dashboard & Integrity Finalization Scenarios
   ]);
 
   const adminCookie = lAdmin.cookie;
-  const adminId = new mongoose.Types.ObjectId(lAdmin.data.user.id);
+  const adminId = lAdmin.data.user.id;
 
   const now = Date.now();
-  const [elecMain, elecTie, elecTampered] = await Election.insertMany([
-    {
-      title: 'M12 Main Election',
-      description: 'Winner test',
-      startDate: new Date(now - 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
-    {
-      title: 'M12 Tie Election',
-      description: 'Tie test',
-      startDate: new Date(now - 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
-    {
-      title: 'M12 Tampered Election',
-      description: 'Tamper block test',
-      startDate: new Date(now - 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
+  const [elecMain, elecTie, elecTampered] = await Promise.all([
+    prisma.election.create({
+      data: {
+        title: 'M12 Main Election',
+        description: 'Winner test',
+        startDate: new Date(now - 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M12 Tie Election',
+        description: 'Tie test',
+        startDate: new Date(now - 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M12 Tampered Election',
+        description: 'Tamper block test',
+        startDate: new Date(now - 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
   ]);
-  createdElectionIds.push(elecMain._id, elecTie._id, elecTampered._id);
+  createdElectionIds.push(elecMain.id, elecTie.id, elecTampered.id);
 
-  const [cMain1, cMain2, cTie1, cTie2, cTamp1] = await Candidate.insertMany([
-    { electionId: elecMain._id, name: 'Main Winner', partyOrAffiliation: 'A' },
-    { electionId: elecMain._id, name: 'Main RunnerUp', partyOrAffiliation: 'B' },
-    { electionId: elecTie._id, name: 'Tie Candidate 1', partyOrAffiliation: 'X' },
-    { electionId: elecTie._id, name: 'Tie Candidate 2', partyOrAffiliation: 'Y' },
-    { electionId: elecTampered._id, name: 'Tampered Candidate', partyOrAffiliation: 'Z' },
-  ]);
-
-  await VoterEligibility.insertMany([
-    { electionId: elecMain._id, voterId: v1Id, eligibilityStatus: 'eligible' },
-    { electionId: elecMain._id, voterId: v2Id, eligibilityStatus: 'eligible' },
-    { electionId: elecMain._id, voterId: v3Id, eligibilityStatus: 'eligible' },
-    { electionId: elecTie._id, voterId: v1Id, eligibilityStatus: 'eligible' },
-    { electionId: elecTie._id, voterId: v2Id, eligibilityStatus: 'eligible' },
-    { electionId: elecTampered._id, voterId: v1Id, eligibilityStatus: 'eligible' },
+  const [cMain1, cMain2, cTie1, cTie2, cTamp1] = await Promise.all([
+    prisma.candidate.create({ data: { electionId: elecMain.id, name: 'Main Winner', partyOrAffiliation: 'A' } }),
+    prisma.candidate.create({ data: { electionId: elecMain.id, name: 'Main RunnerUp', partyOrAffiliation: 'B' } }),
+    prisma.candidate.create({ data: { electionId: elecTie.id, name: 'Tie Candidate 1', partyOrAffiliation: 'X' } }),
+    prisma.candidate.create({ data: { electionId: elecTie.id, name: 'Tie Candidate 2', partyOrAffiliation: 'Y' } }),
+    prisma.candidate.create({ data: { electionId: elecTampered.id, name: 'Tampered Candidate', partyOrAffiliation: 'Z' } }),
   ]);
 
-  // Cast votes in elecMain (2 for cMain1, 1 for cMain2)
+  await prisma.voterEligibility.createMany({
+    data: [
+      { electionId: elecMain.id, voterId: v1Id, eligibilityStatus: 'eligible' },
+      { electionId: elecMain.id, voterId: v2Id, eligibilityStatus: 'eligible' },
+      { electionId: elecMain.id, voterId: v3Id, eligibilityStatus: 'eligible' },
+      { electionId: elecTie.id, voterId: v1Id, eligibilityStatus: 'eligible' },
+      { electionId: elecTie.id, voterId: v2Id, eligibilityStatus: 'eligible' },
+      { electionId: elecTampered.id, voterId: v1Id, eligibilityStatus: 'eligible' },
+    ],
+  });
+
   assert.equal(
-    (
-      await request('/votes/submit', {
-        method: 'POST',
-        cookie: l1.cookie,
-        body: { electionId: elecMain._id, candidateId: cMain1._id },
-      })
-    ).status,
+    (await request('/votes/submit', { method: 'POST', cookie: l1.cookie, body: { electionId: elecMain.id, candidateId: cMain1.id } })).status,
     201
   );
   assert.equal(
-    (
-      await request('/votes/submit', {
-        method: 'POST',
-        cookie: l2.cookie,
-        body: { electionId: elecMain._id, candidateId: cMain1._id },
-      })
-    ).status,
+    (await request('/votes/submit', { method: 'POST', cookie: l2.cookie, body: { electionId: elecMain.id, candidateId: cMain1.id } })).status,
     201
   );
   assert.equal(
-    (
-      await request('/votes/submit', {
-        method: 'POST',
-        cookie: l3.cookie,
-        body: { electionId: elecMain._id, candidateId: cMain2._id },
-      })
-    ).status,
+    (await request('/votes/submit', { method: 'POST', cookie: l3.cookie, body: { electionId: elecMain.id, candidateId: cMain2.id } })).status,
     201
   );
 
-  // Cast tie votes in elecTie (1 for cTie1, 1 for cTie2)
   assert.equal(
-    (
-      await request('/votes/submit', {
-        method: 'POST',
-        cookie: l1.cookie,
-        body: { electionId: elecTie._id, candidateId: cTie1._id },
-      })
-    ).status,
+    (await request('/votes/submit', { method: 'POST', cookie: l1.cookie, body: { electionId: elecTie.id, candidateId: cTie1.id } })).status,
     201
   );
   assert.equal(
-    (
-      await request('/votes/submit', {
-        method: 'POST',
-        cookie: l2.cookie,
-        body: { electionId: elecTie._id, candidateId: cTie2._id },
-      })
-    ).status,
+    (await request('/votes/submit', { method: 'POST', cookie: l2.cookie, body: { electionId: elecTie.id, candidateId: cTie2.id } })).status,
     201
   );
 
-  // Cast 1 vote in elecTampered, then tamper recordHash directly in DB
   assert.equal(
-    (
-      await request('/votes/submit', {
-        method: 'POST',
-        cookie: l1.cookie,
-        body: { electionId: elecTampered._id, candidateId: cTamp1._id },
-      })
-    ).status,
+    (await request('/votes/submit', { method: 'POST', cookie: l1.cookie, body: { electionId: elecTampered.id, candidateId: cTamp1.id } })).status,
     201
   );
 
   await t.test('Unauthenticated users cannot access results (401)', async () => {
     assert.equal((await request('/results/summary')).status, 401);
-    assert.equal((await request(`/results/${elecMain._id}`)).status, 401);
+    assert.equal((await request(`/results/${elecMain.id}`)).status, 401);
   });
 
   await t.test('Active elections do not reveal provisional vote counts', async () => {
-    const res = await request(`/results/${elecMain._id}`, { cookie: l1.cookie });
+    const res = await request(`/results/${elecMain.id}`, { cookie: l1.cookie });
     assert.equal(res.status, 200);
     assert.equal(res.data.published, false);
     assert.equal(res.data.totalVotes, null);
     assert.equal(res.data.candidates.length, 0);
 
-    // Cannot finalize while active
-    const finRes = await request(`/elections/${elecMain._id}/finalize-results`, {
+    const finRes = await request(`/elections/${elecMain.id}/finalize-results`, {
       method: 'POST',
       cookie: adminCookie,
     });
@@ -251,7 +212,7 @@ test('Milestone 12 Election Results Dashboard & Integrity Finalization Scenarios
   });
 
   await t.test('Voter cannot finalize results (403)', async () => {
-    const res = await request(`/elections/${elecMain._id}/finalize-results`, {
+    const res = await request(`/elections/${elecMain.id}/finalize-results`, {
       method: 'POST',
       cookie: l1.cookie,
     });
@@ -259,13 +220,13 @@ test('Milestone 12 Election Results Dashboard & Integrity Finalization Scenarios
   });
 
   await t.test('Admin finalizes valid completed elections and both Admin & Voter see accurate counts', async () => {
-    await request(`/elections/${elecMain._id}/status`, {
+    await request(`/elections/${elecMain.id}/status`, {
       method: 'PATCH',
       cookie: adminCookie,
       body: { status: 'completed' },
     });
 
-    const finRes = await request(`/elections/${elecMain._id}/finalize-results`, {
+    const finRes = await request(`/elections/${elecMain.id}/finalize-results`, {
       method: 'POST',
       cookie: adminCookie,
     });
@@ -273,8 +234,8 @@ test('Milestone 12 Election Results Dashboard & Integrity Finalization Scenarios
     assert.equal(finRes.data.election.resultsPublished, true);
 
     const [adminView, voterView] = await Promise.all([
-      request(`/results/${elecMain._id}`, { cookie: adminCookie }),
-      request(`/results/${elecMain._id}`, { cookie: l1.cookie }),
+      request(`/results/${elecMain.id}`, { cookie: adminCookie }),
+      request(`/results/${elecMain.id}`, { cookie: l1.cookie }),
     ]);
 
     for (const view of [adminView, voterView]) {
@@ -293,17 +254,17 @@ test('Milestone 12 Election Results Dashboard & Integrity Finalization Scenarios
   });
 
   await t.test('Tied elections are handled correctly', async () => {
-    await request(`/elections/${elecTie._id}/status`, {
+    await request(`/elections/${elecTie.id}/status`, {
       method: 'PATCH',
       cookie: adminCookie,
       body: { status: 'completed' },
     });
-    await request(`/elections/${elecTie._id}/finalize-results`, {
+    await request(`/elections/${elecTie.id}/finalize-results`, {
       method: 'POST',
       cookie: adminCookie,
     });
 
-    const res = await request(`/results/${elecTie._id}`, { cookie: l1.cookie });
+    const res = await request(`/results/${elecTie.id}`, { cookie: l1.cookie });
     assert.equal(res.status, 200);
     assert.equal(res.data.published, true);
     assert.equal(res.data.isTie, true);
@@ -312,25 +273,26 @@ test('Milestone 12 Election Results Dashboard & Integrity Finalization Scenarios
   });
 
   await t.test('Integrity verification failure prevents results publication (409)', async () => {
-    await Ballot.updateOne(
-      { electionId: elecTampered._id, sequenceNumber: 1 },
-      { $set: { recordHash: 'f'.repeat(64) } }
-    );
+    await prisma.ballot.update({
+      where: {
+        electionId_sequenceNumber: { electionId: elecTampered.id, sequenceNumber: 1 },
+      },
+      data: { recordHash: 'f'.repeat(64) },
+    });
 
-    await request(`/elections/${elecTampered._id}/status`, {
+    await request(`/elections/${elecTampered.id}/status`, {
       method: 'PATCH',
       cookie: adminCookie,
       body: { status: 'completed' },
     });
 
-    const finRes = await request(`/elections/${elecTampered._id}/finalize-results`, {
+    const finRes = await request(`/elections/${elecTampered.id}/finalize-results`, {
       method: 'POST',
       cookie: adminCookie,
     });
     assert.equal(finRes.status, 409);
 
-    const viewRes = await request(`/results/${elecTampered._id}`, { cookie: l1.cookie });
+    const viewRes = await request(`/results/${elecTampered.id}`, { cookie: l1.cookie });
     assert.equal(viewRes.data.published, false);
   });
 });
-

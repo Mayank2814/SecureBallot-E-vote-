@@ -1,6 +1,4 @@
-const Election = require('../models/Election');
-const User = require('../models/User');
-const VoterEligibility = require('../models/VoterEligibility');
+const { prisma } = require('../config/prisma');
 const { recordAuditEvent } = require('./auditService');
 
 function createError(statusCode, message) {
@@ -13,29 +11,32 @@ function createError(statusCode, message) {
  * Lists all active voter accounts alongside their eligibility status for a given election.
  */
 async function listElectionEligibility(electionId) {
-  const election = await Election.findById(electionId).select('_id title status').lean();
+  const election = await prisma.election.findUnique({
+    where: { id: electionId },
+    select: { id: true, title: true, status: true },
+  });
   if (!election) {
     throw createError(404, 'Election not found');
   }
 
   const [voters, eligibilityDocs] = await Promise.all([
-    User.find({ role: 'voter', accountStatus: 'active' })
-      .select('fullName email accountStatus')
-      .sort({ fullName: 1 })
-      .lean(),
-    VoterEligibility.find({ electionId })
-      .select('voterId eligibilityStatus verifiedAt')
-      .lean(),
+    prisma.user.findMany({
+      where: { role: 'voter', accountStatus: 'active' },
+      select: { id: true, fullName: true, email: true, accountStatus: true },
+      orderBy: { fullName: 'asc' },
+    }),
+    prisma.voterEligibility.findMany({
+      where: { electionId },
+      select: { voterId: true, eligibilityStatus: true, verifiedAt: true },
+    }),
   ]);
 
-  const eligibilityMap = new Map(
-    eligibilityDocs.map((doc) => [doc.voterId.toString(), doc])
-  );
+  const eligibilityMap = new Map(eligibilityDocs.map((doc) => [doc.voterId, doc]));
 
   return voters.map((voter) => {
-    const record = eligibilityMap.get(voter._id.toString());
+    const record = eligibilityMap.get(voter.id);
     return {
-      voterId: voter._id.toString(),
+      voterId: voter.id,
       fullName: voter.fullName,
       email: voter.email,
       eligibilityStatus: record?.eligibilityStatus || 'not_assigned',
@@ -49,8 +50,14 @@ async function listElectionEligibility(electionId) {
  */
 async function setVoterEligibility(electionId, voterId, eligibilityStatus, adminId) {
   const [election, voter] = await Promise.all([
-    Election.findById(electionId).select('_id status').lean(),
-    User.findById(voterId).select('_id role accountStatus').lean(),
+    prisma.election.findUnique({
+      where: { id: electionId },
+      select: { id: true, status: true },
+    }),
+    prisma.user.findUnique({
+      where: { id: voterId },
+      select: { id: true, role: true, accountStatus: true },
+    }),
   ]);
 
   if (!election) {
@@ -60,16 +67,21 @@ async function setVoterEligibility(electionId, voterId, eligibilityStatus, admin
     throw createError(404, 'Voter account not found');
   }
 
-  const record = await VoterEligibility.findOneAndUpdate(
-    { electionId, voterId },
-    {
-      $set: {
-        eligibilityStatus,
-        verifiedAt: eligibilityStatus === 'eligible' ? new Date() : null,
-      },
+  const record = await prisma.voterEligibility.upsert({
+    where: {
+      electionId_voterId: { electionId, voterId },
     },
-    { upsert: true, returnDocument: 'after' }
-  );
+    update: {
+      eligibilityStatus,
+      verifiedAt: eligibilityStatus === 'eligible' ? new Date() : null,
+    },
+    create: {
+      electionId,
+      voterId,
+      eligibilityStatus,
+      verifiedAt: eligibilityStatus === 'eligible' ? new Date() : null,
+    },
+  });
 
   await recordAuditEvent({
     actorId: adminId,
@@ -78,7 +90,7 @@ async function setVoterEligibility(electionId, voterId, eligibilityStatus, admin
     entityType: 'VoterEligibility',
     entityId: electionId,
     status: 'success',
-    details: { voterId: voterId.toString(), eligibilityStatus },
+    details: { voterId, eligibilityStatus },
   });
 
   return record;
@@ -88,4 +100,3 @@ module.exports = {
   listElectionEligibility,
   setVoterEligibility,
 };
-

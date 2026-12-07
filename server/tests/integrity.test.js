@@ -7,17 +7,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const mongoose = require('mongoose');
 
 const app = require('../src/app');
-const User = require('../src/models/User');
-const Election = require('../src/models/Election');
-const Candidate = require('../src/models/Candidate');
-const VoterEligibility = require('../src/models/VoterEligibility');
-const VoterParticipation = require('../src/models/VoterParticipation');
-const Ballot = require('../src/models/Ballot');
-const ElectionCounter = require('../src/models/ElectionCounter');
-const AuditLog = require('../src/models/AuditLog');
+const { prisma } = require('../src/config/prisma');
 const {
   GENESIS_HASH,
   HASH_VERSION,
@@ -83,7 +75,7 @@ function runCppVerifier(filePath) {
 }
 
 test.before(async () => {
-  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
+  await prisma.$connect();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -99,28 +91,29 @@ test.after(async () => {
     if (fs.existsSync(f)) fs.unlinkSync(f);
   }
   if (createdElectionIds.length > 0) {
-    await Ballot.deleteMany({ electionId: { $in: createdElectionIds } });
-    await ElectionCounter.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterParticipation.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterEligibility.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Candidate.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Election.deleteMany({ _id: { $in: createdElectionIds } });
-    await AuditLog.deleteMany({ entityId: { $in: createdElectionIds } });
+    await prisma.ballot.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.electionCounter.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterParticipation.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterEligibility.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.candidate.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.election.deleteMany({ where: { id: { in: createdElectionIds } } });
+    await prisma.auditLog.deleteMany({ where: { entityId: { in: createdElectionIds } } });
   }
   if (createdUserIds.length > 0) {
-    await AuditLog.deleteMany({
-      $or: [{ actorId: { $in: createdUserIds } }, { entityId: { $in: createdUserIds } }],
+    await prisma.auditLog.deleteMany({
+      where: {
+        OR: [{ actorId: { in: createdUserIds } }, { entityId: { in: createdUserIds } }],
+      },
     });
-    await User.deleteMany({ _id: { $in: createdUserIds } });
+    await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
   }
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await mongoose.connection.close();
+  await prisma.$disconnect();
 });
 
 test('Milestone 8 Cross-Language SHA256-v1 Hash-Chain & C++ Verifier Scenarios', async (t) => {
-  // Deterministic test vector check
   await t.test('Canonical JSON & SHA256-v1 test vector matches expected digest', () => {
     const canonical = buildCanonicalBallotPayload({
       electionId: '65e000000000000000000010',
@@ -162,9 +155,9 @@ test('Milestone 8 Cross-Language SHA256-v1 Hash-Chain & C++ Verifier Scenarios',
     )
   );
 
-  const v1Id = new mongoose.Types.ObjectId(r1.data.user.id);
-  const v2Id = new mongoose.Types.ObjectId(r2.data.user.id);
-  const v3Id = new mongoose.Types.ObjectId(r3.data.user.id);
+  const v1Id = r1.data.user.id;
+  const v2Id = r2.data.user.id;
+  const v3Id = r3.data.user.id;
   createdUserIds.push(v1Id, v2Id, v3Id);
 
   const [l1, l2, l3, lAdmin] = await Promise.all([
@@ -181,83 +174,92 @@ test('Milestone 8 Cross-Language SHA256-v1 Hash-Chain & C++ Verifier Scenarios',
   ]);
 
   const adminCookie = lAdmin.cookie;
-  const adminId = new mongoose.Types.ObjectId(lAdmin.data.user.id);
+  const adminId = lAdmin.data.user.id;
 
   const now = Date.now();
-  const [elecA, elecB, elecLegacy] = await Election.insertMany([
-    {
-      title: 'M8 Election A',
-      description: 'Primary SHA256-v1 test election',
-      startDate: new Date(now - 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
-    {
-      title: 'M8 Election B',
-      description: 'Second independent chain',
-      startDate: new Date(now - 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
-    {
-      title: 'M8 Legacy Placeholder Election',
-      description: 'Contains PENDING-v0 record',
-      startDate: new Date(now - 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
+  const [elecA, elecB, elecLegacy] = await Promise.all([
+    prisma.election.create({
+      data: {
+        title: 'M8 Election A',
+        description: 'Primary SHA256-v1 test election',
+        startDate: new Date(now - 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M8 Election B',
+        description: 'Second independent chain',
+        startDate: new Date(now - 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M8 Legacy Placeholder Election',
+        description: 'Contains PENDING-v0 record',
+        startDate: new Date(now - 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
   ]);
-  createdElectionIds.push(elecA._id, elecB._id, elecLegacy._id);
+  createdElectionIds.push(elecA.id, elecB.id, elecLegacy.id);
 
-  const [candA1, candA2, candB1, candLegacy] = await Candidate.insertMany([
-    { electionId: elecA._id, name: 'A Candidate 1', partyOrAffiliation: 'X' },
-    { electionId: elecA._id, name: 'A Candidate 2', partyOrAffiliation: 'Y' },
-    { electionId: elecB._id, name: 'B Candidate 1', partyOrAffiliation: 'Z' },
-    { electionId: elecLegacy._id, name: 'Legacy Candidate', partyOrAffiliation: 'L' },
-  ]);
-
-  await VoterEligibility.insertMany([
-    { electionId: elecA._id, voterId: v1Id, eligibilityStatus: 'eligible' },
-    { electionId: elecA._id, voterId: v2Id, eligibilityStatus: 'eligible' },
-    { electionId: elecA._id, voterId: v3Id, eligibilityStatus: 'eligible' },
-    { electionId: elecB._id, voterId: v1Id, eligibilityStatus: 'eligible' },
-    { electionId: elecLegacy._id, voterId: v2Id, eligibilityStatus: 'eligible' },
+  const [candA1, candA2, candB1, candLegacy] = await Promise.all([
+    prisma.candidate.create({ data: { electionId: elecA.id, name: 'A Candidate 1', partyOrAffiliation: 'X' } }),
+    prisma.candidate.create({ data: { electionId: elecA.id, name: 'A Candidate 2', partyOrAffiliation: 'Y' } }),
+    prisma.candidate.create({ data: { electionId: elecB.id, name: 'B Candidate 1', partyOrAffiliation: 'Z' } }),
+    prisma.candidate.create({ data: { electionId: elecLegacy.id, name: 'Legacy Candidate', partyOrAffiliation: 'L' } }),
   ]);
 
-  // Seed 1 legacy placeholder ballot in elecLegacy
-  await ElectionCounter.create({ electionId: elecLegacy._id, lastSequence: 1 });
-  await Ballot.create({
-    electionId: elecLegacy._id,
-    candidateId: candLegacy._id,
-    sequenceNumber: 1,
-    previousHash: 'PENDING_MILESTONE_8',
-    recordHash: 'PENDING_MILESTONE_8',
-    hashVersion: 'PENDING-v0',
+  await prisma.voterEligibility.createMany({
+    data: [
+      { electionId: elecA.id, voterId: v1Id, eligibilityStatus: 'eligible' },
+      { electionId: elecA.id, voterId: v2Id, eligibilityStatus: 'eligible' },
+      { electionId: elecA.id, voterId: v3Id, eligibilityStatus: 'eligible' },
+      { electionId: elecB.id, voterId: v1Id, eligibilityStatus: 'eligible' },
+      { electionId: elecLegacy.id, voterId: v2Id, eligibilityStatus: 'eligible' },
+    ],
+  });
+
+  await prisma.electionCounter.create({ data: { electionId: elecLegacy.id, lastSequence: 1 } });
+  await prisma.ballot.create({
+    data: {
+      electionId: elecLegacy.id,
+      candidateId: candLegacy.id,
+      sequenceNumber: 1,
+      previousHash: 'PENDING_MILESTONE_8',
+      recordHash: 'PENDING_MILESTONE_8',
+      hashVersion: 'PENDING-v0',
+    },
   });
 
   await t.test('1 & 9. Node.js generates separate valid SHA256-v1 chains for Election A and Election B', async () => {
     const s1 = await request('/votes/submit', {
       method: 'POST',
       cookie: l1.cookie,
-      body: { electionId: elecA._id, candidateId: candA1._id },
+      body: { electionId: elecA.id, candidateId: candA1.id },
     });
     const s2 = await request('/votes/submit', {
       method: 'POST',
       cookie: l2.cookie,
-      body: { electionId: elecA._id, candidateId: candA2._id },
+      body: { electionId: elecA.id, candidateId: candA2.id },
     });
     const s3 = await request('/votes/submit', {
       method: 'POST',
       cookie: l3.cookie,
-      body: { electionId: elecA._id, candidateId: candA1._id },
+      body: { electionId: elecA.id, candidateId: candA1.id },
     });
     const sB = await request('/votes/submit', {
       method: 'POST',
       cookie: l1.cookie,
-      body: { electionId: elecB._id, candidateId: candB1._id },
+      body: { electionId: elecB.id, candidateId: candB1.id },
     });
 
     assert.equal(s1.status, 201);
@@ -267,12 +269,12 @@ test('Milestone 8 Cross-Language SHA256-v1 Hash-Chain & C++ Verifier Scenarios',
   });
 
   await t.test('Export endpoint requires admin role and excludes voter PII', async () => {
-    const voterExport = await request(`/elections/${elecA._id}/export-ballots`, {
+    const voterExport = await request(`/elections/${elecA.id}/export-ballots`, {
       cookie: l1.cookie,
     });
     assert.equal(voterExport.status, 403);
 
-    const adminExport = await request(`/elections/${elecA._id}/export-ballots`, {
+    const adminExport = await request(`/elections/${elecA.id}/export-ballots`, {
       cookie: adminCookie,
     });
     assert.equal(adminExport.status, 200);
@@ -286,10 +288,9 @@ test('Milestone 8 Cross-Language SHA256-v1 Hash-Chain & C++ Verifier Scenarios',
   await t.test('2-8. C++ verifier validates exported chains and rejects all tampered variants', async () => {
     assert.ok(fs.existsSync(CPP_VERIFIER_EXE), `Expected C++ binary at ${CPP_VERIFIER_EXE}`);
 
-    const expA = (await request(`/elections/${elecA._id}/export-ballots`, { cookie: adminCookie })).data;
-    const expB = (await request(`/elections/${elecB._id}/export-ballots`, { cookie: adminCookie })).data;
+    const expA = (await request(`/elections/${elecA.id}/export-ballots`, { cookie: adminCookie })).data;
+    const expB = (await request(`/elections/${elecB.id}/export-ballots`, { cookie: adminCookie })).data;
 
-    // 2. Valid chains pass
     const resA = runCppVerifier(writeTempJson('valid_A', expA));
     assert.equal(resA.exitCode, 0, resA.output);
     assert.match(resA.output, /Status: VALID/);
@@ -298,22 +299,18 @@ test('Milestone 8 Cross-Language SHA256-v1 Hash-Chain & C++ Verifier Scenarios',
     assert.equal(resB.exitCode, 0, resB.output);
     assert.match(resB.output, /Status: VALID/);
 
-    // 3. Modified candidate selection
     const modCand = structuredClone(expA);
-    modCand.ballots[1].candidateId = candA1._id.toString();
+    modCand.ballots[1].candidateId = candA1.id;
     assert.notEqual(runCppVerifier(writeTempJson('mod_cand', modCand)).exitCode, 0);
 
-    // 4. Modified recordHash
     const modHash = structuredClone(expA);
     modHash.ballots[0].recordHash = 'f'.repeat(64);
     assert.notEqual(runCppVerifier(writeTempJson('mod_hash', modHash)).exitCode, 0);
 
-    // 5. Modified previousHash
     const modPrev = structuredClone(expA);
     modPrev.ballots[2].previousHash = 'a'.repeat(64);
     assert.notEqual(runCppVerifier(writeTempJson('mod_prev', modPrev)).exitCode, 0);
 
-    // 6. Missing and duplicate sequence numbers
     const missingSeq = structuredClone(expA);
     missingSeq.ballots.splice(1, 1);
     assert.notEqual(runCppVerifier(writeTempJson('missing_seq', missingSeq)).exitCode, 0);
@@ -322,23 +319,20 @@ test('Milestone 8 Cross-Language SHA256-v1 Hash-Chain & C++ Verifier Scenarios',
     dupSeq.ballots[1].sequenceNumber = 1;
     assert.notEqual(runCppVerifier(writeTempJson('dup_seq', dupSeq)).exitCode, 0);
 
-    // 7. Reordered records
     const reordered = structuredClone(expA);
     [reordered.ballots[0], reordered.ballots[1]] = [reordered.ballots[1], reordered.ballots[0]];
     assert.notEqual(runCppVerifier(writeTempJson('reordered', reordered)).exitCode, 0);
 
-    // 8. Placeholder PENDING-v0 records rejected by both C++ and Node.js vote append
     const expLegacy = (
-      await request(`/elections/${elecLegacy._id}/export-ballots`, { cookie: adminCookie })
+      await request(`/elections/${elecLegacy.id}/export-ballots`, { cookie: adminCookie })
     ).data;
     assert.notEqual(runCppVerifier(writeTempJson('legacy', expLegacy)).exitCode, 0);
 
     const appendLegacyRes = await request('/votes/submit', {
       method: 'POST',
       cookie: l2.cookie,
-      body: { electionId: elecLegacy._id, candidateId: candLegacy._id },
+      body: { electionId: elecLegacy.id, candidateId: candLegacy.id },
     });
     assert.equal(appendLegacyRes.status, 409);
   });
 });
-

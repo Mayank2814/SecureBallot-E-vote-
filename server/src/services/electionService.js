@@ -1,5 +1,4 @@
-const Election = require('../models/Election');
-const Candidate = require('../models/Candidate');
+const { prisma } = require('../config/prisma');
 const { recordAuditEvent } = require('./auditService');
 
 const ALLOWED_TRANSITIONS = {
@@ -18,18 +17,21 @@ function createError(statusCode, message) {
   return err;
 }
 
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function withIdAlias(doc) {
+  if (!doc) return doc;
+  return { ...doc, _id: doc.id };
 }
 
 async function createElection(data, adminId) {
-  const election = await Election.create({
-    title: data.title,
-    description: data.description,
-    startDate: data.startDate,
-    endDate: data.endDate,
-    status: 'draft',
-    createdBy: adminId,
+  const election = await prisma.election.create({
+    data: {
+      title: data.title,
+      description: data.description,
+      startDate: data.startDate,
+      endDate: data.endDate,
+      status: 'draft',
+      createdBy: adminId,
+    },
   });
 
   await recordAuditEvent({
@@ -37,49 +39,55 @@ async function createElection(data, adminId) {
     eventType: 'admin',
     action: 'ELECTION_CREATED',
     entityType: 'Election',
-    entityId: election._id,
+    entityId: election.id,
     status: 'success',
     details: { title: election.title, status: election.status },
   });
 
-  return election;
+  return withIdAlias(election);
 }
 
 async function listElections({ page = 1, limit = 10, search = '', status = '', sort = 'newest' }) {
   const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
   const safeLimit = Math.min(50, Math.max(1, Number.parseInt(limit, 10) || 10));
 
-  const query = {};
+  const where = {};
   if (search && search.trim()) {
-    query.title = { $regex: escapeRegex(search.trim()), $options: 'i' };
+    where.title = { contains: search.trim() };
   }
   if (status && status !== 'all') {
-    query.status = status;
+    where.status = status;
   }
 
-  const sortOrder = sort === 'oldest' ? { createdAt: 1 } : { createdAt: -1 };
+  const orderBy = sort === 'oldest' ? { createdAt: 'asc' } : { createdAt: 'desc' };
 
   const [elections, total] = await Promise.all([
-    Election.find(query)
-      .sort(sortOrder)
-      .skip((safePage - 1) * safeLimit)
-      .limit(safeLimit)
-      .populate('createdBy', 'fullName role')
-      .lean(),
-    Election.countDocuments(query),
+    prisma.election.findMany({
+      where,
+      orderBy,
+      skip: (safePage - 1) * safeLimit,
+      take: safeLimit,
+      include: {
+        creator: {
+          select: { id: true, fullName: true, role: true },
+        },
+        _count: {
+          select: { candidates: true },
+        },
+      },
+    }),
+    prisma.election.count({ where }),
   ]);
 
-  const electionIds = elections.map((e) => e._id);
-  const candidateCounts = await Candidate.aggregate([
-    { $match: { electionId: { $in: electionIds } } },
-    { $group: { _id: '$electionId', count: { $sum: 1 } } },
-  ]);
-
-  const countMap = new Map(candidateCounts.map((c) => [c._id.toString(), c.count]));
-  const enriched = elections.map((e) => ({
-    ...e,
-    candidatesCount: countMap.get(e._id.toString()) || 0,
-  }));
+  const enriched = elections.map((e) => {
+    const { creator, _count, ...rest } = e;
+    return {
+      ...rest,
+      _id: e.id,
+      createdBy: creator ? { _id: creator.id, fullName: creator.fullName, role: creator.role } : null,
+      candidatesCount: _count?.candidates || 0,
+    };
+  });
 
   return {
     elections: enriched,
@@ -93,26 +101,33 @@ async function listElections({ page = 1, limit = 10, search = '', status = '', s
 }
 
 async function getElectionById(id) {
-  const election = await Election.findById(id)
-    .populate('createdBy', 'fullName role')
-    .lean();
+  const election = await prisma.election.findUnique({
+    where: { id },
+    include: {
+      creator: {
+        select: { id: true, fullName: true, role: true },
+      },
+      candidates: {
+        orderBy: { createdAt: 'asc' },
+      },
+    },
+  });
 
   if (!election) {
     throw createError(404, 'Election not found');
   }
 
-  const candidates = await Candidate.find({ electionId: id })
-    .sort({ createdAt: 1 })
-    .lean();
-
+  const { creator, candidates, ...rest } = election;
   return {
-    ...election,
-    candidates,
+    ...rest,
+    _id: election.id,
+    createdBy: creator ? { _id: creator.id, fullName: creator.fullName, role: creator.role } : null,
+    candidates: candidates.map(withIdAlias),
   };
 }
 
 async function updateElection(id, updates, adminId) {
-  const election = await Election.findById(id);
+  const election = await prisma.election.findUnique({ where: { id } });
   if (!election) {
     throw createError(404, 'Election not found');
   }
@@ -131,28 +146,32 @@ async function updateElection(id, updates, adminId) {
     throw createError(400, 'End date must be strictly after start date');
   }
 
-  if (updates.title !== undefined) election.title = updates.title;
-  if (updates.description !== undefined) election.description = updates.description;
-  if (updates.startDate !== undefined) election.startDate = updates.startDate;
-  if (updates.endDate !== undefined) election.endDate = updates.endDate;
+  const dataToUpdate = {};
+  if (updates.title !== undefined) dataToUpdate.title = updates.title;
+  if (updates.description !== undefined) dataToUpdate.description = updates.description;
+  if (updates.startDate !== undefined) dataToUpdate.startDate = updates.startDate;
+  if (updates.endDate !== undefined) dataToUpdate.endDate = updates.endDate;
 
-  await election.save();
+  const updated = await prisma.election.update({
+    where: { id },
+    data: dataToUpdate,
+  });
 
   await recordAuditEvent({
     actorId: adminId,
     eventType: 'admin',
     action: 'ELECTION_UPDATED',
     entityType: 'Election',
-    entityId: election._id,
+    entityId: updated.id,
     status: 'success',
-    details: { title: election.title, status: election.status },
+    details: { title: updated.title, status: updated.status },
   });
 
-  return election;
+  return withIdAlias(updated);
 }
 
 async function transitionElectionStatus(id, nextStatus, adminId) {
-  const election = await Election.findById(id);
+  const election = await prisma.election.findUnique({ where: { id } });
   if (!election) {
     throw createError(404, 'Election not found');
   }
@@ -177,20 +196,22 @@ async function transitionElectionStatus(id, nextStatus, adminId) {
     }
   }
 
-  election.status = nextStatus;
-  await election.save();
+  const updated = await prisma.election.update({
+    where: { id },
+    data: { status: nextStatus },
+  });
 
   await recordAuditEvent({
     actorId: adminId,
     eventType: 'admin',
     action: 'ELECTION_STATUS_CHANGED',
     entityType: 'Election',
-    entityId: election._id,
+    entityId: updated.id,
     status: 'success',
     details: { from: currentStatus, to: nextStatus },
   });
 
-  return election;
+  return withIdAlias(updated);
 }
 
 module.exports = {
@@ -201,4 +222,3 @@ module.exports = {
   updateElection,
   transitionElectionStatus,
 };
-

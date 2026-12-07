@@ -1,0 +1,206 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  admin
+  voter
+}
+
+enum AccountStatus {
+  active
+  suspended
+  pending
+}
+
+enum ElectionStatus {
+  draft
+  scheduled
+  active
+  completed
+  cancelled
+}
+
+enum EligibilityStatus {
+  pending
+  eligible
+  ineligible
+  revoked
+}
+
+enum CheckpointSource {
+  system
+  admin
+  cpp_verifier @map("cpp-verifier")
+}
+
+enum AuditEventType {
+  auth
+  admin
+  voting
+  integrity
+  system
+}
+
+enum AuditStatus {
+  success
+  failure
+}
+
+model User {
+  id            String        @id @default(cuid()) @db.VarChar(36)
+  fullName      String        @db.VarChar(100)
+  email         String        @unique @db.VarChar(255)
+  passwordHash  String        @db.VarChar(255)
+  role          UserRole      @default(voter)
+  accountStatus AccountStatus @default(active)
+  createdAt     DateTime      @default(now()) @db.DateTime(3)
+  updatedAt     DateTime      @updatedAt @db.DateTime(3)
+
+  createdElections Election[]           @relation("ElectionCreator")
+  eligibilities    VoterEligibility[]
+  participations   VoterParticipation[]
+  auditLogs        AuditLog[]           @relation("AuditActor")
+
+  @@index([role, accountStatus])
+  @@map("users")
+}
+
+model Election {
+  id                 String         @id @default(cuid()) @db.VarChar(36)
+  title              String         @db.VarChar(150)
+  description        String         @db.Text
+  startDate          DateTime       @db.DateTime(3)
+  endDate            DateTime       @db.DateTime(3)
+  status             ElectionStatus @default(draft)
+  createdBy          String         @db.VarChar(36)
+  resultsPublished   Boolean        @default(false)
+  resultsPublishedAt DateTime?      @db.DateTime(3)
+  createdAt          DateTime       @default(now()) @db.DateTime(3)
+  updatedAt          DateTime       @updatedAt @db.DateTime(3)
+
+  creator        User                  @relation("ElectionCreator", fields: [createdBy], references: [id], onDelete: Restrict)
+  candidates     Candidate[]
+  eligibilities  VoterEligibility[]
+  participations VoterParticipation[]
+  ballots        Ballot[]
+  counter        ElectionCounter?
+  checkpoints    IntegrityCheckpoint[]
+
+  @@index([status, startDate])
+  @@index([createdBy])
+  @@map("elections")
+}
+
+model Candidate {
+  id                 String   @id @default(cuid()) @db.VarChar(36)
+  electionId         String   @db.VarChar(36)
+  name               String   @db.VarChar(100)
+  description        String?  @db.Text
+  partyOrAffiliation String   @default("Independent") @db.VarChar(100)
+  profileImage       String?  @db.VarChar(500)
+  createdAt          DateTime @default(now()) @db.DateTime(3)
+
+  election Election @relation(fields: [electionId], references: [id], onDelete: Cascade)
+  ballots  Ballot[]
+
+  @@index([electionId, name])
+  @@map("candidates")
+}
+
+model VoterEligibility {
+  id                String            @id @default(cuid()) @db.VarChar(36)
+  electionId        String            @db.VarChar(36)
+  voterId           String            @db.VarChar(36)
+  eligibilityStatus EligibilityStatus @default(eligible)
+  verifiedAt        DateTime?         @db.DateTime(3)
+
+  election Election @relation(fields: [electionId], references: [id], onDelete: Cascade)
+  voter    User     @relation(fields: [voterId], references: [id], onDelete: Cascade)
+
+  @@unique([electionId, voterId])
+  @@index([voterId, eligibilityStatus])
+  @@map("voter_eligibilities")
+}
+
+model VoterParticipation {
+  id          String    @id @default(cuid()) @db.VarChar(36)
+  electionId  String    @db.VarChar(36)
+  voterId     String    @db.VarChar(36)
+  hasVoted    Boolean   @default(false)
+  submittedAt DateTime? @db.DateTime(3)
+
+  election Election @relation(fields: [electionId], references: [id], onDelete: Cascade)
+  voter    User     @relation(fields: [voterId], references: [id], onDelete: Cascade)
+
+  @@unique([electionId, voterId])
+  @@map("voter_participations")
+}
+
+model Ballot {
+  id             String   @id @default(cuid()) @db.VarChar(36)
+  electionId     String   @db.VarChar(36)
+  candidateId    String   @db.VarChar(36)
+  sequenceNumber Int
+  previousHash   String   @db.VarChar(64)
+  recordHash     String   @db.VarChar(64)
+  hashVersion    String   @default("SHA256-v1") @db.VarChar(32)
+  createdAt      DateTime @default(now()) @db.DateTime(3)
+
+  election  Election  @relation(fields: [electionId], references: [id], onDelete: Restrict)
+  candidate Candidate @relation(fields: [candidateId], references: [id], onDelete: Restrict)
+
+  @@unique([electionId, sequenceNumber])
+  @@index([electionId, recordHash])
+  @@map("ballots")
+}
+
+model ElectionCounter {
+  id           String @id @default(cuid()) @db.VarChar(36)
+  electionId   String @unique @db.VarChar(36)
+  lastSequence Int    @default(0)
+
+  election Election @relation(fields: [electionId], references: [id], onDelete: Cascade)
+
+  @@map("election_counters")
+}
+
+model IntegrityCheckpoint {
+  id                 String           @id @default(cuid()) @db.VarChar(36)
+  electionId         String           @db.VarChar(36)
+  lastSequenceNumber Int
+  latestRecordHash   String           @db.VarChar(64)
+  hashVersion        String           @default("SHA256-v1") @db.VarChar(32)
+  checkpointSource   CheckpointSource @default(system)
+  createdAt          DateTime         @default(now()) @db.DateTime(3)
+
+  election Election @relation(fields: [electionId], references: [id], onDelete: Cascade)
+
+  @@index([electionId, lastSequenceNumber])
+  @@index([electionId, createdAt])
+  @@map("integrity_checkpoints")
+}
+
+model AuditLog {
+  id         String         @id @default(cuid()) @db.VarChar(36)
+  actorId    String?        @db.VarChar(36)
+  eventType  AuditEventType @default(system)
+  action     String         @db.VarChar(100)
+  entityType String         @db.VarChar(50)
+  entityId   String?        @db.VarChar(36)
+  status     AuditStatus    @default(success)
+  details    Json?
+  createdAt  DateTime       @default(now()) @db.DateTime(3)
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+  @@map("audit_logs")
+}
+

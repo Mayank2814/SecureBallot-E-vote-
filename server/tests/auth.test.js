@@ -3,12 +3,10 @@ require('dotenv').config();
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 
 const app = require('../src/app');
-const User = require('../src/models/User');
-const AuditLog = require('../src/models/AuditLog');
+const { prisma } = require('../src/config/prisma');
 
 let server;
 let baseUrl;
@@ -39,7 +37,7 @@ async function request(path, { method = 'GET', body, cookie } = {}) {
 }
 
 test.before(async () => {
-  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
+  await prisma.$connect();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -52,15 +50,22 @@ test.before(async () => {
 
 test.after(async () => {
   if (createdEmails.length > 0) {
-    const users = await User.find({ email: { $in: createdEmails } });
-    const ids = users.map((u) => u._id);
-    await AuditLog.deleteMany({ $or: [{ actorId: { $in: ids } }, { entityId: { $in: ids } }] });
-    await User.deleteMany({ _id: { $in: ids } });
+    const users = await prisma.user.findMany({
+      where: { email: { in: createdEmails } },
+      select: { id: true },
+    });
+    const ids = users.map((u) => u.id);
+    if (ids.length > 0) {
+      await prisma.auditLog.deleteMany({
+        where: { OR: [{ actorId: { in: ids } }, { entityId: { in: ids } }] },
+      });
+      await prisma.user.deleteMany({ where: { id: { in: ids } } });
+    }
   }
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await mongoose.connection.close();
+  await prisma.$disconnect();
 });
 
 test('Milestone 4 Authentication & Authorization Scenarios', async (t) => {
@@ -127,7 +132,7 @@ test('Milestone 4 Authentication & Authorization Scenarios', async (t) => {
   });
 
   await t.test('5. Verify password is stored as a bcrypt hash', async () => {
-    const user = await User.findOne({ email: voterEmail }).select('+passwordHash');
+    const user = await prisma.user.findUnique({ where: { email: voterEmail } });
     assert.ok(user);
     assert.notEqual(user.passwordHash, voterPassword);
     assert.ok(user.passwordHash.startsWith('$2'));
@@ -189,7 +194,7 @@ test('Milestone 4 Authentication & Authorization Scenarios', async (t) => {
 
   await t.test('14. Reject invalid or expired JWT', async () => {
     const expiredToken = jwt.sign(
-      { sub: new mongoose.Types.ObjectId().toString(), role: 'voter' },
+      { sub: 'cltest000000000000000001', role: 'voter' },
       process.env.JWT_SECRET,
       { expiresIn: -10 }
     );

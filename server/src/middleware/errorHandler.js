@@ -27,6 +27,26 @@ function errorHandler(err, req, res, next) {
     });
   }
 
+  // Prisma known request errors
+  if (err.code === 'P2002') {
+    return res.status(409).json({
+      success: false,
+      message: 'A record with this unique value already exists',
+    });
+  }
+  if (err.code === 'P2025') {
+    return res.status(404).json({
+      success: false,
+      message: 'Requested record was not found',
+    });
+  }
+  if (err.code === 'P2003') {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid relational reference',
+    });
+  }
+
   const statusCode = err.statusCode || 500;
   const safeMessage =
     statusCode >= 500 ? 'Internal Server Error' : err.message || 'Request failed';

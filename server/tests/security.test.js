@@ -7,18 +7,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 
 const app = require('../src/app');
-const User = require('../src/models/User');
-const Election = require('../src/models/Election');
-const Candidate = require('../src/models/Candidate');
-const VoterEligibility = require('../src/models/VoterEligibility');
-const VoterParticipation = require('../src/models/VoterParticipation');
-const Ballot = require('../src/models/Ballot');
-const ElectionCounter = require('../src/models/ElectionCounter');
-const AuditLog = require('../src/models/AuditLog');
+const { prisma } = require('../src/config/prisma');
 const { sanitizeDetails } = require('../src/services/auditService');
 
 const CPP_VERIFIER_EXE = path.resolve(
@@ -69,7 +61,7 @@ function request(reqPath, { method = 'GET', body, cookie } = {}) {
 }
 
 test.before(async () => {
-  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
+  await prisma.$connect();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -85,25 +77,27 @@ test.after(async () => {
     if (fs.existsSync(f)) fs.unlinkSync(f);
   }
   if (createdElectionIds.length > 0) {
-    await Ballot.deleteMany({ electionId: { $in: createdElectionIds } });
-    await ElectionCounter.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterParticipation.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterEligibility.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Candidate.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Election.deleteMany({ _id: { $in: createdElectionIds } });
-    await AuditLog.deleteMany({ entityId: { $in: createdElectionIds } });
+    await prisma.ballot.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.electionCounter.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterParticipation.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterEligibility.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.candidate.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.election.deleteMany({ where: { id: { in: createdElectionIds } } });
+    await prisma.auditLog.deleteMany({ where: { entityId: { in: createdElectionIds } } });
   }
   if (createdUserIds.length > 0) {
-    await AuditLog.deleteMany({
-      $or: [{ actorId: { $in: createdUserIds } }, { entityId: { $in: createdUserIds } }],
+    await prisma.auditLog.deleteMany({
+      where: {
+        OR: [{ actorId: { in: createdUserIds } }, { entityId: { in: createdUserIds } }],
+      },
     });
-    await User.deleteMany({ _id: { $in: createdUserIds } });
+    await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
   }
-  await AuditLog.deleteMany({ action: 'USER_LOGIN_FAILED', actorId: null });
+  await prisma.auditLog.deleteMany({ where: { action: 'USER_LOGIN_FAILED', actorId: null } });
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await mongoose.connection.close();
+  await prisma.$disconnect();
 });
 
 test('Milestone 9 Security Hardening & Audit Logging Scenarios', async (t) => {
@@ -121,8 +115,8 @@ test('Milestone 9 Security Hardening & Audit Logging Scenarios', async (t) => {
       body: { fullName: 'M9 Voter 2', email: v2Email, password, confirmPassword: password },
     }),
   ]);
-  const v1Id = new mongoose.Types.ObjectId(r1.data.user.id);
-  const v2Id = new mongoose.Types.ObjectId(r2.data.user.id);
+  const v1Id = r1.data.user.id;
+  const v2Id = r2.data.user.id;
   createdUserIds.push(v1Id, v2Id);
 
   const [l1, l2, lAdmin] = await Promise.all([
@@ -140,26 +134,30 @@ test('Milestone 9 Security Hardening & Audit Logging Scenarios', async (t) => {
   const v1Cookie = l1.cookie;
   const v2Cookie = l2.cookie;
   const adminCookie = lAdmin.cookie;
-  const adminId = new mongoose.Types.ObjectId(lAdmin.data.user.id);
+  const adminId = lAdmin.data.user.id;
 
   const now = Date.now();
-  const [elecActive, elecClosed] = await Election.insertMany([
-    {
-      title: 'M9 Active Election',
-      description: 'Security test election',
-      startDate: new Date(now - 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
-    {
-      title: 'M9 Closed Election',
-      description: 'Outside voting window',
-      startDate: new Date(now - 86400 * 1000),
-      endDate: new Date(now - 3600 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
+  const [elecActive, elecClosed] = await Promise.all([
+    prisma.election.create({
+      data: {
+        title: 'M9 Active Election',
+        description: 'Security test election',
+        startDate: new Date(now - 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M9 Closed Election',
+        description: 'Outside voting window',
+        startDate: new Date(now - 86400 * 1000),
+        endDate: new Date(now - 3600 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
   ]);
   createdElectionIds.push(elecActive._id, elecClosed._id);
 

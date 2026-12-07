@@ -3,15 +3,9 @@ require('dotenv').config();
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const mongoose = require('mongoose');
 
 const app = require('../src/app');
-const User = require('../src/models/User');
-const Election = require('../src/models/Election');
-const Candidate = require('../src/models/Candidate');
-const VoterEligibility = require('../src/models/VoterEligibility');
-const VoterParticipation = require('../src/models/VoterParticipation');
-const AuditLog = require('../src/models/AuditLog');
+const { prisma } = require('../src/config/prisma');
 
 let server;
 let baseUrl;
@@ -43,7 +37,7 @@ async function request(path, { method = 'GET', body, cookie } = {}) {
 }
 
 test.before(async () => {
-  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
+  await prisma.$connect();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -56,22 +50,24 @@ test.before(async () => {
 
 test.after(async () => {
   if (createdElectionIds.length > 0) {
-    await VoterParticipation.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterEligibility.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Candidate.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Election.deleteMany({ _id: { $in: createdElectionIds } });
-    await AuditLog.deleteMany({ entityId: { $in: createdElectionIds } });
+    await prisma.voterParticipation.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterEligibility.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.candidate.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.election.deleteMany({ where: { id: { in: createdElectionIds } } });
+    await prisma.auditLog.deleteMany({ where: { entityId: { in: createdElectionIds } } });
   }
   if (createdUserIds.length > 0) {
-    await AuditLog.deleteMany({
-      $or: [{ actorId: { $in: createdUserIds } }, { entityId: { $in: createdUserIds } }],
+    await prisma.auditLog.deleteMany({
+      where: {
+        OR: [{ actorId: { in: createdUserIds } }, { entityId: { in: createdUserIds } }],
+      },
     });
-    await User.deleteMany({ _id: { $in: createdUserIds } });
+    await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
   }
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await mongoose.connection.close();
+  await prisma.$disconnect();
 });
 
 test('Milestone 6 Voter Dashboard & Election Discovery Scenarios', async (t) => {
@@ -99,8 +95,8 @@ test('Milestone 6 Voter Dashboard & Election Discovery Scenarios', async (t) => 
   });
   assert.equal(reg1.status, 201);
   assert.equal(reg2.status, 201);
-  const voter1Id = new mongoose.Types.ObjectId(reg1.data.user.id);
-  const voter2Id = new mongoose.Types.ObjectId(reg2.data.user.id);
+  const voter1Id = reg1.data.user.id;
+  const voter2Id = reg2.data.user.id;
   createdUserIds.push(voter1Id, voter2Id);
 
   const login1 = await request('/auth/login', {
@@ -122,63 +118,75 @@ test('Milestone 6 Voter Dashboard & Election Discovery Scenarios', async (t) => 
     },
   });
   const adminCookie = adminLogin.cookie;
-  const adminId = new mongoose.Types.ObjectId(adminLogin.data.user.id);
+  const adminId = adminLogin.data.user.id;
 
   // Create 3 elections: 1 active (eligible for voter1), 1 scheduled (eligible for voter1), 1 active (eligible ONLY for voter2)
   const now = Date.now();
-  const [elecActive, elecScheduled, elecOther] = await Election.insertMany([
-    {
-      title: 'M6 Alpha Active Election',
-      description: 'Active election for voter1',
-      startDate: new Date(now + 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
-    {
-      title: 'M6 Beta Upcoming Election',
-      description: 'Scheduled election for voter1',
-      startDate: new Date(now + 7200 * 1000),
-      endDate: new Date(now + 172800 * 1000),
-      status: 'scheduled',
-      createdBy: adminId,
-    },
-    {
-      title: 'M6 Gamma Ineligible Election',
-      description: 'Only for voter2',
-      startDate: new Date(now + 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
+  const [elecActive, elecScheduled, elecOther] = await Promise.all([
+    prisma.election.create({
+      data: {
+        title: 'M6 Alpha Active Election',
+        description: 'Active election for voter1',
+        startDate: new Date(now + 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M6 Beta Upcoming Election',
+        description: 'Scheduled election for voter1',
+        startDate: new Date(now + 7200 * 1000),
+        endDate: new Date(now + 172800 * 1000),
+        status: 'scheduled',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M6 Gamma Ineligible Election',
+        description: 'Only for voter2',
+        startDate: new Date(now + 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
   ]);
-  createdElectionIds.push(elecActive._id, elecScheduled._id, elecOther._id);
+  createdElectionIds.push(elecActive.id, elecScheduled.id, elecOther.id);
 
-  await Candidate.insertMany([
-    {
-      electionId: elecActive._id,
-      name: 'Candidate Priya',
-      partyOrAffiliation: 'CSE',
-      description: 'Candidate 1 bio',
-    },
-    {
-      electionId: elecActive._id,
-      name: 'Candidate Rohan',
-      partyOrAffiliation: 'Independent',
-      description: 'Candidate 2 bio',
-    },
-  ]);
+  await prisma.candidate.createMany({
+    data: [
+      {
+        electionId: elecActive.id,
+        name: 'Candidate Priya',
+        partyOrAffiliation: 'CSE',
+        description: 'Candidate 1 bio',
+      },
+      {
+        electionId: elecActive.id,
+        name: 'Candidate Rohan',
+        partyOrAffiliation: 'Independent',
+        description: 'Candidate 2 bio',
+      },
+    ],
+  });
 
-  await VoterEligibility.insertMany([
-    { electionId: elecActive._id, voterId: voter1Id, eligibilityStatus: 'eligible' },
-    { electionId: elecScheduled._id, voterId: voter1Id, eligibilityStatus: 'eligible' },
-    { electionId: elecOther._id, voterId: voter2Id, eligibilityStatus: 'eligible' },
-  ]);
+  await prisma.voterEligibility.createMany({
+    data: [
+      { electionId: elecActive.id, voterId: voter1Id, eligibilityStatus: 'eligible' },
+      { electionId: elecScheduled.id, voterId: voter1Id, eligibilityStatus: 'eligible' },
+      { electionId: elecOther.id, voterId: voter2Id, eligibilityStatus: 'eligible' },
+    ],
+  });
 
-  await VoterParticipation.insertMany([
-    { electionId: elecActive._id, voterId: voter1Id, hasVoted: true, submittedAt: new Date() },
-    { electionId: elecOther._id, voterId: voter2Id, hasVoted: true, submittedAt: new Date() },
-  ]);
+  await prisma.voterParticipation.createMany({
+    data: [
+      { electionId: elecActive.id, voterId: voter1Id, hasVoted: true, submittedAt: new Date() },
+      { electionId: elecOther.id, voterId: voter2Id, hasVoted: true, submittedAt: new Date() },
+    ],
+  });
 
   await t.test('3. Unauthenticated users cannot access voter APIs (401)', async () => {
     const res = await request('/voter/dashboard');
@@ -217,11 +225,11 @@ test('Milestone 6 Voter Dashboard & Election Discovery Scenarios', async (t) => 
     const filterRes = await request('/voter/elections?status=active', { cookie: voter1Cookie });
     assert.equal(filterRes.status, 200);
     assert.equal(filterRes.data.elections.length, 1);
-    assert.equal(filterRes.data.elections[0]._id, elecActive._id.toString());
+    assert.equal(filterRes.data.elections[0]._id, elecActive.id);
   });
 
   await t.test('7, 9, 10 & 11. Election details show candidates and own participation without exposing selections or other voters', async () => {
-    const res = await request(`/voter/elections/${elecActive._id}`, { cookie: voter1Cookie });
+    const res = await request(`/voter/elections/${elecActive.id}`, { cookie: voter1Cookie });
     assert.equal(res.status, 200);
     assert.equal(res.data.candidates.length, 2);
     assert.equal(res.data.candidates[0].name, 'Candidate Priya');
@@ -231,11 +239,11 @@ test('Milestone 6 Voter Dashboard & Election Discovery Scenarios', async (t) => 
   });
 
   await t.test('8 & 10. Ineligible voter cannot access another election details (403)', async () => {
-    const res = await request(`/voter/elections/${elecOther._id}`, { cookie: voter1Cookie });
+    const res = await request(`/voter/elections/${elecOther.id}`, { cookie: voter1Cookie });
     assert.equal(res.status, 403);
 
     // Voter2 CAN access elecOther, and cannot see voter1's participation
-    const res2 = await request(`/voter/elections/${elecOther._id}`, { cookie: voter2Cookie });
+    const res2 = await request(`/voter/elections/${elecOther.id}`, { cookie: voter2Cookie });
     assert.equal(res2.status, 200);
     assert.equal(res2.data.participation.hasVoted, true);
   });

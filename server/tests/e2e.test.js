@@ -3,17 +3,9 @@ require('dotenv').config();
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const mongoose = require('mongoose');
+const { prisma } = require('../src/config/prisma');
 
 const app = require('../src/app');
-const User = require('../src/models/User');
-const Election = require('../src/models/Election');
-const Candidate = require('../src/models/Candidate');
-const VoterEligibility = require('../src/models/VoterEligibility');
-const VoterParticipation = require('../src/models/VoterParticipation');
-const Ballot = require('../src/models/Ballot');
-const ElectionCounter = require('../src/models/ElectionCounter');
-const AuditLog = require('../src/models/AuditLog');
 
 let server;
 let baseUrl;
@@ -48,7 +40,7 @@ async function request(reqPath, { method = 'GET', body, cookie } = {}) {
 }
 
 test.before(async () => {
-  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
+  await prisma.$connect();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -61,24 +53,26 @@ test.before(async () => {
 
 test.after(async () => {
   if (createdElectionIds.length > 0) {
-    await Ballot.deleteMany({ electionId: { $in: createdElectionIds } });
-    await ElectionCounter.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterParticipation.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterEligibility.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Candidate.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Election.deleteMany({ _id: { $in: createdElectionIds } });
-    await AuditLog.deleteMany({ entityId: { $in: createdElectionIds } });
+    await prisma.ballot.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.electionCounter.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterParticipation.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterEligibility.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.candidate.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.election.deleteMany({ where: { id: { in: createdElectionIds } } });
+    await prisma.auditLog.deleteMany({ where: { entityId: { in: createdElectionIds } } });
   }
   if (createdUserIds.length > 0) {
-    await AuditLog.deleteMany({
-      $or: [{ actorId: { $in: createdUserIds } }, { entityId: { $in: createdUserIds } }],
+    await prisma.auditLog.deleteMany({
+      where: {
+        OR: [{ actorId: { in: createdUserIds } }, { entityId: { in: createdUserIds } }],
+      },
     });
-    await User.deleteMany({ _id: { $in: createdUserIds } });
+    await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
   }
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await mongoose.connection.close();
+  await prisma.$disconnect();
 });
 
 test('Milestone 10 End-to-End Integration Workflow', async () => {
@@ -101,7 +95,7 @@ test('Milestone 10 End-to-End Integration Workflow', async () => {
   });
   assert.equal(regRes.status, 201);
   const voterId = regRes.data.user.id;
-  createdUserIds.push(new mongoose.Types.ObjectId(voterId));
+  createdUserIds.push(voterId);
 
   // 10. Log in as an admin
   const adminLogin = await request('/auth/login', {
@@ -129,7 +123,7 @@ test('Milestone 10 End-to-End Integration Workflow', async () => {
   });
   assert.equal(elecRes.status, 201);
   const electionId = elecRes.data.election._id;
-  createdElectionIds.push(new mongoose.Types.ObjectId(electionId));
+  createdElectionIds.push(electionId);
 
   // 12. Admin adds candidates
   const cand1Res = await request(`/elections/${electionId}/candidates`, {

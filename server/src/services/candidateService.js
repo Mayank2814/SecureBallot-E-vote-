@@ -1,5 +1,4 @@
-const Election = require('../models/Election');
-const Candidate = require('../models/Candidate');
+const { prisma } = require('../config/prisma');
 const { recordAuditEvent } = require('./auditService');
 
 const MUTABLE_ELECTION_STATUSES = ['draft', 'scheduled'];
@@ -10,12 +9,13 @@ function createError(statusCode, message) {
   return err;
 }
 
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function withIdAlias(doc) {
+  if (!doc) return doc;
+  return { ...doc, _id: doc.id };
 }
 
 async function ensureElectionAllowsCandidateChanges(electionId) {
-  const election = await Election.findById(electionId);
+  const election = await prisma.election.findUnique({ where: { id: electionId } });
   if (!election) {
     throw createError(404, 'Election not found');
   }
@@ -33,20 +33,23 @@ async function ensureElectionAllowsCandidateChanges(electionId) {
 async function addCandidate(electionId, data, adminId) {
   await ensureElectionAllowsCandidateChanges(electionId);
 
-  const duplicate = await Candidate.findOne({
-    electionId,
-    name: { $regex: `^${escapeRegex(data.name)}$`, $options: 'i' },
+  const existing = await prisma.candidate.findMany({
+    where: { electionId },
+    select: { name: true },
   });
-  if (duplicate) {
+  const lowerName = data.name.toLowerCase();
+  if (existing.some((c) => c.name.toLowerCase() === lowerName)) {
     throw createError(409, 'A candidate with this name already exists in this election');
   }
 
-  const candidate = await Candidate.create({
-    electionId,
-    name: data.name,
-    description: data.description || '',
-    partyOrAffiliation: data.partyOrAffiliation || 'Independent',
-    profileImage: data.profileImage || null,
+  const candidate = await prisma.candidate.create({
+    data: {
+      electionId,
+      name: data.name,
+      description: data.description || '',
+      partyOrAffiliation: data.partyOrAffiliation || 'Independent',
+      profileImage: data.profileImage || null,
+    },
   });
 
   await recordAuditEvent({
@@ -54,25 +57,32 @@ async function addCandidate(electionId, data, adminId) {
     eventType: 'admin',
     action: 'CANDIDATE_ADDED',
     entityType: 'Candidate',
-    entityId: candidate._id,
+    entityId: candidate.id,
     status: 'success',
-    details: { electionId: electionId.toString(), name: candidate.name },
+    details: { electionId, name: candidate.name },
   });
 
-  return candidate;
+  return withIdAlias(candidate);
 }
 
 async function listCandidatesByElection(electionId) {
-  const election = await Election.findById(electionId).lean();
+  const election = await prisma.election.findUnique({
+    where: { id: electionId },
+    select: { id: true },
+  });
   if (!election) {
     throw createError(404, 'Election not found');
   }
 
-  return Candidate.find({ electionId }).sort({ createdAt: 1 }).lean();
+  const candidates = await prisma.candidate.findMany({
+    where: { electionId },
+    orderBy: { createdAt: 'asc' },
+  });
+  return candidates.map(withIdAlias);
 }
 
 async function updateCandidate(candidateId, updates, adminId) {
-  const candidate = await Candidate.findById(candidateId);
+  const candidate = await prisma.candidate.findUnique({ where: { id: candidateId } });
   if (!candidate) {
     throw createError(404, 'Candidate not found');
   }
@@ -80,59 +90,63 @@ async function updateCandidate(candidateId, updates, adminId) {
   await ensureElectionAllowsCandidateChanges(candidate.electionId);
 
   if (updates.name && updates.name.toLowerCase() !== candidate.name.toLowerCase()) {
-    const duplicate = await Candidate.findOne({
-      electionId: candidate.electionId,
-      _id: { $ne: candidate._id },
-      name: { $regex: `^${escapeRegex(updates.name)}$`, $options: 'i' },
+    const others = await prisma.candidate.findMany({
+      where: { electionId: candidate.electionId, id: { not: candidate.id } },
+      select: { name: true },
     });
-    if (duplicate) {
+    const lowerName = updates.name.toLowerCase();
+    if (others.some((c) => c.name.toLowerCase() === lowerName)) {
       throw createError(409, 'Another candidate with this name already exists in this election');
     }
   }
 
-  if (updates.name !== undefined) candidate.name = updates.name;
-  if (updates.description !== undefined) candidate.description = updates.description;
+  const dataToUpdate = {};
+  if (updates.name !== undefined) dataToUpdate.name = updates.name;
+  if (updates.description !== undefined) dataToUpdate.description = updates.description;
   if (updates.partyOrAffiliation !== undefined) {
-    candidate.partyOrAffiliation = updates.partyOrAffiliation || 'Independent';
+    dataToUpdate.partyOrAffiliation = updates.partyOrAffiliation || 'Independent';
   }
-  if (updates.profileImage !== undefined) candidate.profileImage = updates.profileImage;
+  if (updates.profileImage !== undefined) dataToUpdate.profileImage = updates.profileImage;
 
-  await candidate.save();
+  const updated = await prisma.candidate.update({
+    where: { id: candidateId },
+    data: dataToUpdate,
+  });
 
   await recordAuditEvent({
     actorId: adminId,
     eventType: 'admin',
     action: 'CANDIDATE_UPDATED',
     entityType: 'Candidate',
-    entityId: candidate._id,
+    entityId: updated.id,
     status: 'success',
-    details: { electionId: candidate.electionId.toString(), name: candidate.name },
+    details: { electionId: updated.electionId, name: updated.name },
   });
 
-  return candidate;
+  return withIdAlias(updated);
 }
 
 async function deleteCandidate(candidateId, adminId) {
-  const candidate = await Candidate.findById(candidateId);
+  const candidate = await prisma.candidate.findUnique({ where: { id: candidateId } });
   if (!candidate) {
     throw createError(404, 'Candidate not found');
   }
 
   await ensureElectionAllowsCandidateChanges(candidate.electionId);
 
-  await candidate.deleteOne();
+  await prisma.candidate.delete({ where: { id: candidateId } });
 
   await recordAuditEvent({
     actorId: adminId,
     eventType: 'admin',
     action: 'CANDIDATE_DELETED',
     entityType: 'Candidate',
-    entityId: candidate._id,
+    entityId: candidate.id,
     status: 'success',
-    details: { electionId: candidate.electionId.toString(), name: candidate.name },
+    details: { electionId: candidate.electionId, name: candidate.name },
   });
 
-  return candidate;
+  return withIdAlias(candidate);
 }
 
 module.exports = {
@@ -141,4 +155,3 @@ module.exports = {
   updateCandidate,
   deleteCandidate,
 };
-

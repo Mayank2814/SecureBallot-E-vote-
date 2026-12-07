@@ -1,7 +1,4 @@
-const Election = require('../models/Election');
-const Candidate = require('../models/Candidate');
-const Ballot = require('../models/Ballot');
-const IntegrityCheckpoint = require('../models/IntegrityCheckpoint');
+const { prisma } = require('../config/prisma');
 const {
   GENESIS_HASH,
   HASH_VERSION,
@@ -79,7 +76,7 @@ function verifyBallotChain(electionId, ballots) {
  * Verifies ballot chain integrity and publishes official results for a completed election.
  */
 async function finalizeElectionResults(electionId, adminId) {
-  const election = await Election.findById(electionId);
+  const election = await prisma.election.findUnique({ where: { id: electionId } });
   if (!election) {
     throw createError(404, 'Election not found');
   }
@@ -92,13 +89,21 @@ async function finalizeElectionResults(electionId, adminId) {
   }
 
   if (election.resultsPublished) {
-    return { election, alreadyPublished: true };
+    return { election: { ...election, _id: election.id }, alreadyPublished: true };
   }
 
-  const ballots = await Ballot.find({ electionId })
-    .select('electionId candidateId sequenceNumber previousHash recordHash hashVersion')
-    .sort({ sequenceNumber: 1 })
-    .lean();
+  const ballots = await prisma.ballot.findMany({
+    where: { electionId },
+    select: {
+      electionId: true,
+      candidateId: true,
+      sequenceNumber: true,
+      previousHash: true,
+      recordHash: true,
+      hashVersion: true,
+    },
+    orderBy: { sequenceNumber: 'asc' },
+  });
 
   if (ballots.length > 0) {
     const verification = verifyBallotChain(electionId, ballots);
@@ -108,7 +113,7 @@ async function finalizeElectionResults(electionId, adminId) {
         eventType: 'integrity',
         action: 'RESULTS_FINALIZATION_FAILED',
         entityType: 'IntegrityCheckpoint',
-        entityId: election._id,
+        entityId: election.id,
         status: 'failure',
         details: { reason: verification.reason, ballotCount: ballots.length },
       });
@@ -116,30 +121,36 @@ async function finalizeElectionResults(electionId, adminId) {
     }
 
     const lastBallot = ballots[ballots.length - 1];
-    await IntegrityCheckpoint.create({
-      electionId: election._id,
-      lastSequenceNumber: lastBallot.sequenceNumber,
-      latestRecordHash: lastBallot.recordHash,
-      hashVersion: HASH_VERSION,
-      checkpointSource: 'system',
+    await prisma.integrityCheckpoint.create({
+      data: {
+        electionId: election.id,
+        lastSequenceNumber: lastBallot.sequenceNumber,
+        latestRecordHash: lastBallot.recordHash,
+        hashVersion: HASH_VERSION,
+        checkpointSource: 'system',
+      },
     });
   }
 
-  election.resultsPublished = true;
-  election.resultsPublishedAt = new Date();
-  await election.save();
+  const updated = await prisma.election.update({
+    where: { id: election.id },
+    data: {
+      resultsPublished: true,
+      resultsPublishedAt: new Date(),
+    },
+  });
 
   await recordAuditEvent({
     actorId: adminId,
     eventType: 'integrity',
     action: 'RESULTS_FINALIZED',
     entityType: 'Election',
-    entityId: election._id,
+    entityId: updated.id,
     status: 'success',
     details: { ballotCount: ballots.length },
   });
 
-  return { election, alreadyPublished: false };
+  return { election: { ...updated, _id: updated.id }, alreadyPublished: false };
 }
 
 /**
@@ -147,20 +158,32 @@ async function finalizeElectionResults(electionId, adminId) {
  * Never exposes provisional vote counts for unpublished/active elections.
  */
 async function getResultsSummary() {
-  const elections = await Election.find({ status: { $ne: 'draft' } })
-    .select('title description status startDate endDate resultsPublished resultsPublishedAt')
-    .sort({ createdAt: -1 })
-    .lean();
+  const elections = await prisma.election.findMany({
+    where: { status: { not: 'draft' } },
+    select: {
+      id: true,
+      title: true,
+      description: true,
+      status: true,
+      startDate: true,
+      endDate: true,
+      resultsPublished: true,
+      resultsPublishedAt: true,
+    },
+    orderBy: { createdAt: 'desc' },
+  });
 
-  const electionIds = elections.map((e) => e._id);
+  const electionIds = elections.map((e) => e.id);
   const publishedIds = elections
     .filter((e) => e.status === 'completed' && e.resultsPublished)
-    .map((e) => e._id);
+    .map((e) => e.id);
 
   const [totalCandidates, totalPublishedVotes] = await Promise.all([
-    Candidate.countDocuments({ electionId: { $in: electionIds } }),
+    electionIds.length > 0
+      ? prisma.candidate.count({ where: { electionId: { in: electionIds } } })
+      : Promise.resolve(0),
     publishedIds.length > 0
-      ? Ballot.countDocuments({ electionId: { $in: publishedIds } })
+      ? prisma.ballot.count({ where: { electionId: { in: publishedIds } } })
       : Promise.resolve(0),
   ]);
 
@@ -174,7 +197,7 @@ async function getResultsSummary() {
       totalVotes: totalPublishedVotes,
       totalCandidates,
     },
-    elections,
+    elections: elections.map((e) => ({ ...e, _id: e.id })),
   };
 }
 
@@ -183,18 +206,30 @@ async function getResultsSummary() {
  * or a safe unpublished status response if the election is not finalized yet.
  */
 async function getElectionResults(electionId) {
-  const election = await Election.findById(electionId)
-    .select('title description status startDate endDate resultsPublished resultsPublishedAt')
-    .lean();
+  const election = await prisma.election.findUnique({
+    where: { id: electionId },
+    select: {
+      id: true,
+      title: true,
+      description: true,
+      status: true,
+      startDate: true,
+      endDate: true,
+      resultsPublished: true,
+      resultsPublishedAt: true,
+    },
+  });
 
   if (!election || election.status === 'draft') {
     throw createError(404, 'Election not found');
   }
 
+  const electionWithAlias = { ...election, _id: election.id };
+
   if (election.status !== 'completed' || !election.resultsPublished) {
     return {
       published: false,
-      election,
+      election: electionWithAlias,
       message:
         election.status === 'completed'
           ? 'This election has ended, but results have not been verified and published by an administrator yet.'
@@ -207,25 +242,33 @@ async function getElectionResults(electionId) {
   }
 
   const [candidates, tallies] = await Promise.all([
-    Candidate.find({ electionId })
-      .select('name partyOrAffiliation description profileImage')
-      .sort({ createdAt: 1 })
-      .lean(),
-    Ballot.aggregate([
-      { $match: { electionId: election._id } },
-      { $group: { _id: '$candidateId', votes: { $sum: 1 } } },
-    ]),
+    prisma.candidate.findMany({
+      where: { electionId },
+      select: {
+        id: true,
+        name: true,
+        partyOrAffiliation: true,
+        description: true,
+        profileImage: true,
+      },
+      orderBy: { createdAt: 'asc' },
+    }),
+    prisma.ballot.groupBy({
+      by: ['candidateId'],
+      where: { electionId },
+      _count: { _all: true },
+    }),
   ]);
 
-  const voteMap = new Map(tallies.map((t) => [t._id.toString(), t.votes]));
-  const totalVotes = tallies.reduce((sum, t) => sum + t.votes, 0);
+  const voteMap = new Map(tallies.map((t) => [t.candidateId, t._count._all]));
+  const totalVotes = tallies.reduce((sum, t) => sum + t._count._all, 0);
 
   const candidateResults = candidates
     .map((c) => {
-      const votes = voteMap.get(c._id.toString()) || 0;
+      const votes = voteMap.get(c.id) || 0;
       const percentage = totalVotes > 0 ? Number(((votes / totalVotes) * 100).toFixed(1)) : 0;
       return {
-        candidateId: c._id.toString(),
+        candidateId: c.id,
         name: c.name,
         partyOrAffiliation: c.partyOrAffiliation || 'Independent',
         description: c.description || '',
@@ -242,7 +285,7 @@ async function getElectionResults(electionId) {
 
   return {
     published: true,
-    election,
+    election: electionWithAlias,
     totalVotes,
     candidates: candidateResults,
     winners,
@@ -256,4 +299,3 @@ module.exports = {
   getResultsSummary,
   getElectionResults,
 };
-

@@ -1,5 +1,4 @@
-const Election = require('../models/Election');
-const Ballot = require('../models/Ballot');
+const { prisma } = require('../config/prisma');
 const { GENESIS_HASH, HASH_VERSION } = require('../utils/hashChain');
 
 function createError(statusCode, message) {
@@ -13,34 +12,37 @@ function createError(statusCode, message) {
  * consumed by the C++ ballot-verifier CLI. Contains zero voter identity or PII.
  */
 async function exportElectionBallots(electionId) {
-  const election = await Election.findById(electionId).select('_id title status').lean();
+  const election = await prisma.election.findUnique({
+    where: { id: electionId },
+    select: { id: true, title: true, status: true },
+  });
   if (!election) {
     throw createError(404, 'Election not found');
   }
 
-  const ballots = await Ballot.find({ electionId })
-    .select('electionId sequenceNumber candidateId previousHash recordHash hashVersion -_id')
-    .sort({ sequenceNumber: 1 })
-    .lean();
+  const ballots = await prisma.ballot.findMany({
+    where: { electionId },
+    select: {
+      electionId: true,
+      sequenceNumber: true,
+      candidateId: true,
+      previousHash: true,
+      recordHash: true,
+      hashVersion: true,
+    },
+    orderBy: { sequenceNumber: 'asc' },
+  });
 
   return {
-    electionId: election._id.toString(),
+    electionId: election.id,
     hashVersion: HASH_VERSION,
     genesisHash: GENESIS_HASH,
     exportedAt: new Date().toISOString(),
     ballotCount: ballots.length,
-    ballots: ballots.map((b) => ({
-      electionId: b.electionId.toString(),
-      sequenceNumber: b.sequenceNumber,
-      candidateId: b.candidateId.toString(),
-      previousHash: b.previousHash,
-      recordHash: b.recordHash,
-      hashVersion: b.hashVersion,
-    })),
+    ballots,
   };
 }
 
 module.exports = {
   exportElectionBallots,
 };
-

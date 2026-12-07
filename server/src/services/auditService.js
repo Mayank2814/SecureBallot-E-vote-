@@ -1,4 +1,4 @@
-const AuditLog = require('../models/AuditLog');
+const { prisma } = require('../config/prisma');
 
 const FORBIDDEN_DETAIL_KEYS = new Set([
   'password',
@@ -46,14 +46,16 @@ async function recordAuditEvent({
   details = {},
 }) {
   try {
-    await AuditLog.create({
-      actorId,
-      eventType,
-      action,
-      entityType,
-      entityId,
-      status,
-      details: sanitizeDetails(details),
+    await prisma.auditLog.create({
+      data: {
+        actorId: actorId ? String(actorId) : null,
+        eventType,
+        action,
+        entityType,
+        entityId: entityId ? String(entityId) : null,
+        status,
+        details: sanitizeDetails(details),
+      },
     });
   } catch (err) {
     // Audit logging failures must not leak sensitive data or corrupt voting transactions

@@ -1,8 +1,7 @@
 require('dotenv').config();
 const bcrypt = require('bcrypt');
-const mongoose = require('mongoose');
-const User = require('../models/User');
-const AuditLog = require('../models/AuditLog');
+const { prisma } = require('../config/prisma');
+const { recordAuditEvent } = require('../services/auditService');
 
 const BCRYPT_SALT_ROUNDS = 12;
 
@@ -15,7 +14,6 @@ async function seedAdmin() {
   const fullName = process.env.SEED_ADMIN_NAME?.trim();
   const email = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
   const password = process.env.SEED_ADMIN_PASSWORD;
-  const mongoUri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/secureballot';
 
   if (!fullName || !email || !password) {
     console.error(
@@ -25,28 +23,30 @@ async function seedAdmin() {
   }
 
   try {
-    await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 5000 });
-
-    const existing = await User.findOne({ email });
+    const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) {
       console.log(`Admin account already exists for ${email} (role: ${existing.role}). Skipping.`);
       return;
     }
 
     const passwordHash = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
-    const admin = await User.create({
-      fullName,
-      email,
-      passwordHash,
-      role: 'admin',
-      accountStatus: 'active',
+    const admin = await prisma.user.create({
+      data: {
+        fullName,
+        email,
+        passwordHash,
+        role: 'admin',
+        accountStatus: 'active',
+      },
     });
 
-    await AuditLog.create({
-      actorId: admin._id,
+    await recordAuditEvent({
+      actorId: admin.id,
+      eventType: 'system',
       action: 'ADMIN_SEEDED',
       entityType: 'User',
-      entityId: admin._id,
+      entityId: admin.id,
+      status: 'success',
       details: { source: 'seedAdmin.js' },
     });
 
@@ -55,9 +55,8 @@ async function seedAdmin() {
     console.error(`Admin seeding failed: ${error.message}`);
     process.exitCode = 1;
   } finally {
-    await mongoose.connection.close();
+    await prisma.$disconnect();
   }
 }
 
 seedAdmin();
-

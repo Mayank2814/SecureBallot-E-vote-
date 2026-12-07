@@ -3,17 +3,9 @@ require('dotenv').config();
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const mongoose = require('mongoose');
 
 const app = require('../src/app');
-const User = require('../src/models/User');
-const Election = require('../src/models/Election');
-const Candidate = require('../src/models/Candidate');
-const VoterEligibility = require('../src/models/VoterEligibility');
-const VoterParticipation = require('../src/models/VoterParticipation');
-const Ballot = require('../src/models/Ballot');
-const ElectionCounter = require('../src/models/ElectionCounter');
-const AuditLog = require('../src/models/AuditLog');
+const { prisma } = require('../src/config/prisma');
 const voteService = require('../src/services/voteService');
 
 let server;
@@ -28,7 +20,7 @@ function extractCookie(setCookieHeader) {
 }
 
 async function request(path, { method = 'GET', body, cookie } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
+  const headers = { 'Content-Type': 'application/json', Connection: 'close' };
   if (cookie) headers.Cookie = cookie;
 
   const res = await fetch(`${baseUrl}${path}`, {
@@ -46,12 +38,7 @@ async function request(path, { method = 'GET', body, cookie } = {}) {
 }
 
 test.before(async () => {
-  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
-  await Promise.all([
-    VoterParticipation.syncIndexes(),
-    Ballot.syncIndexes(),
-    ElectionCounter.syncIndexes(),
-  ]);
+  await prisma.$connect();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -64,24 +51,26 @@ test.before(async () => {
 
 test.after(async () => {
   if (createdElectionIds.length > 0) {
-    await Ballot.deleteMany({ electionId: { $in: createdElectionIds } });
-    await ElectionCounter.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterParticipation.deleteMany({ electionId: { $in: createdElectionIds } });
-    await VoterEligibility.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Candidate.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Election.deleteMany({ _id: { $in: createdElectionIds } });
-    await AuditLog.deleteMany({ entityId: { $in: createdElectionIds } });
+    await prisma.ballot.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.electionCounter.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterParticipation.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.voterEligibility.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.candidate.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.election.deleteMany({ where: { id: { in: createdElectionIds } } });
+    await prisma.auditLog.deleteMany({ where: { entityId: { in: createdElectionIds } } });
   }
   if (createdUserIds.length > 0) {
-    await AuditLog.deleteMany({
-      $or: [{ actorId: { $in: createdUserIds } }, { entityId: { $in: createdUserIds } }],
+    await prisma.auditLog.deleteMany({
+      where: {
+        OR: [{ actorId: { in: createdUserIds } }, { entityId: { in: createdUserIds } }],
+      },
     });
-    await User.deleteMany({ _id: { $in: createdUserIds } });
+    await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
   }
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await mongoose.connection.close();
+  await prisma.$disconnect();
 });
 
 test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t) => {
@@ -105,10 +94,10 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     )
   );
 
-  const v1Id = new mongoose.Types.ObjectId(r1.data.user.id);
-  const v2Id = new mongoose.Types.ObjectId(r2.data.user.id);
-  const v3Id = new mongoose.Types.ObjectId(r3.data.user.id);
-  const ineligId = new mongoose.Types.ObjectId(rInelig.data.user.id);
+  const v1Id = r1.data.user.id;
+  const v2Id = r2.data.user.id;
+  const v3Id = r3.data.user.id;
+  const ineligId = rInelig.data.user.id;
   createdUserIds.push(v1Id, v2Id, v3Id, ineligId);
 
   const [l1, l2, l3, lInelig, lAdmin] = await Promise.all([
@@ -130,55 +119,69 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
   const v3Cookie = l3.cookie;
   const ineligCookie = lInelig.cookie;
   const adminCookie = lAdmin.cookie;
-  const adminId = new mongoose.Types.ObjectId(lAdmin.data.user.id);
+  const adminId = lAdmin.data.user.id;
 
   const now = Date.now();
-  const [elecActive, elecCompleted, elecFuture] = await Election.insertMany([
-    {
-      title: 'M7 Active Election',
-      description: 'Open now for voting',
-      startDate: new Date(now - 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
-    {
-      title: 'M7 Completed Election',
-      description: 'Already closed',
-      startDate: new Date(now - 86400 * 1000),
-      endDate: new Date(now - 3600 * 1000),
-      status: 'completed',
-      createdBy: adminId,
-    },
-    {
-      title: 'M7 Future Window Election',
-      description: 'Active status but startDate in future',
-      startDate: new Date(now + 3600 * 1000),
-      endDate: new Date(now + 86400 * 1000),
-      status: 'active',
-      createdBy: adminId,
-    },
+  const [elecActive, elecCompleted, elecFuture] = await Promise.all([
+    prisma.election.create({
+      data: {
+        title: 'M7 Active Election',
+        description: 'Open now for voting',
+        startDate: new Date(now - 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M7 Completed Election',
+        description: 'Already closed',
+        startDate: new Date(now - 86400 * 1000),
+        endDate: new Date(now - 3600 * 1000),
+        status: 'completed',
+        createdBy: adminId,
+      },
+    }),
+    prisma.election.create({
+      data: {
+        title: 'M7 Future Window Election',
+        description: 'Active status but startDate in future',
+        startDate: new Date(now + 3600 * 1000),
+        endDate: new Date(now + 86400 * 1000),
+        status: 'active',
+        createdBy: adminId,
+      },
+    }),
   ]);
-  createdElectionIds.push(elecActive._id, elecCompleted._id, elecFuture._id);
+  createdElectionIds.push(elecActive.id, elecCompleted.id, elecFuture.id);
 
-  const [cand1, cand2, candOther] = await Candidate.insertMany([
-    { electionId: elecActive._id, name: 'Candidate Alpha', partyOrAffiliation: 'A' },
-    { electionId: elecActive._id, name: 'Candidate Beta', partyOrAffiliation: 'B' },
-    { electionId: elecCompleted._id, name: 'Candidate Other', partyOrAffiliation: 'C' },
+  const [cand1, cand2, candOther] = await Promise.all([
+    prisma.candidate.create({
+      data: { electionId: elecActive.id, name: 'Candidate Alpha', partyOrAffiliation: 'A' },
+    }),
+    prisma.candidate.create({
+      data: { electionId: elecActive.id, name: 'Candidate Beta', partyOrAffiliation: 'B' },
+    }),
+    prisma.candidate.create({
+      data: { electionId: elecCompleted.id, name: 'Candidate Other', partyOrAffiliation: 'C' },
+    }),
   ]);
 
-  await VoterEligibility.insertMany([
-    { electionId: elecActive._id, voterId: v1Id, eligibilityStatus: 'eligible' },
-    { electionId: elecActive._id, voterId: v2Id, eligibilityStatus: 'eligible' },
-    { electionId: elecActive._id, voterId: v3Id, eligibilityStatus: 'eligible' },
-    { electionId: elecCompleted._id, voterId: v1Id, eligibilityStatus: 'eligible' },
-    { electionId: elecFuture._id, voterId: v1Id, eligibilityStatus: 'eligible' },
-  ]);
+  await prisma.voterEligibility.createMany({
+    data: [
+      { electionId: elecActive.id, voterId: v1Id, eligibilityStatus: 'eligible' },
+      { electionId: elecActive.id, voterId: v2Id, eligibilityStatus: 'eligible' },
+      { electionId: elecActive.id, voterId: v3Id, eligibilityStatus: 'eligible' },
+      { electionId: elecCompleted.id, voterId: v1Id, eligibilityStatus: 'eligible' },
+      { electionId: elecFuture.id, voterId: v1Id, eligibilityStatus: 'eligible' },
+    ],
+  });
 
   await t.test('2. Unauthenticated user attempts to vote (401)', async () => {
     const res = await request('/votes/submit', {
       method: 'POST',
-      body: { electionId: elecActive._id, candidateId: cand1._id },
+      body: { electionId: elecActive.id, candidateId: cand1.id },
     });
     assert.equal(res.status, 401);
   });
@@ -187,7 +190,7 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     const res = await request('/votes/submit', {
       method: 'POST',
       cookie: adminCookie,
-      body: { electionId: elecActive._id, candidateId: cand1._id },
+      body: { electionId: elecActive.id, candidateId: cand1.id },
     });
     assert.equal(res.status, 403);
   });
@@ -196,7 +199,7 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     const res = await request('/votes/submit', {
       method: 'POST',
       cookie: ineligCookie,
-      body: { electionId: elecActive._id, candidateId: cand1._id },
+      body: { electionId: elecActive.id, candidateId: cand1.id },
     });
     assert.equal(res.status, 403);
   });
@@ -205,7 +208,7 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     const res = await request('/votes/submit', {
       method: 'POST',
       cookie: v1Cookie,
-      body: { electionId: elecCompleted._id, candidateId: candOther._id },
+      body: { electionId: elecCompleted.id, candidateId: candOther.id },
     });
     assert.equal(res.status, 400);
   });
@@ -214,7 +217,7 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     const res = await request('/votes/submit', {
       method: 'POST',
       cookie: v1Cookie,
-      body: { electionId: elecFuture._id, candidateId: cand1._id },
+      body: { electionId: elecFuture.id, candidateId: cand1.id },
     });
     assert.equal(res.status, 400);
   });
@@ -223,7 +226,7 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     const badFormat = await request('/votes/submit', {
       method: 'POST',
       cookie: v1Cookie,
-      body: { electionId: elecActive._id, candidateId: 'not-an-objectid' },
+      body: { electionId: elecActive.id, candidateId: 'bad' },
     });
     assert.equal(badFormat.status, 400);
 
@@ -231,8 +234,8 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
       method: 'POST',
       cookie: v1Cookie,
       body: {
-        electionId: elecActive._id,
-        candidateId: new mongoose.Types.ObjectId().toString(),
+        electionId: elecActive.id,
+        candidateId: 'cltest000000000000000099',
       },
     });
     assert.equal(missingCand.status, 404);
@@ -242,7 +245,7 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     const res = await request('/votes/submit', {
       method: 'POST',
       cookie: v1Cookie,
-      body: { electionId: elecActive._id, candidateId: candOther._id },
+      body: { electionId: elecActive.id, candidateId: candOther.id },
     });
     assert.equal(res.status, 400);
   });
@@ -251,7 +254,7 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     const res = await request('/votes/submit', {
       method: 'POST',
       cookie: v1Cookie,
-      body: { electionId: elecActive._id, candidateId: cand1._id },
+      body: { electionId: elecActive.id, candidateId: cand1.id },
     });
     assert.equal(res.status, 201);
     assert.equal(res.data.success, true);
@@ -261,7 +264,7 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     const dup = await request('/votes/submit', {
       method: 'POST',
       cookie: v1Cookie,
-      body: { electionId: elecActive._id, candidateId: cand2._id },
+      body: { electionId: elecActive.id, candidateId: cand2.id },
     });
     assert.equal(dup.status, 409);
   });
@@ -271,12 +274,12 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
       request('/votes/submit', {
         method: 'POST',
         cookie: v2Cookie,
-        body: { electionId: elecActive._id, candidateId: cand1._id },
+        body: { electionId: elecActive.id, candidateId: cand1.id },
       }),
       request('/votes/submit', {
         method: 'POST',
         cookie: v2Cookie,
-        body: { electionId: elecActive._id, candidateId: cand2._id },
+        body: { electionId: elecActive.id, candidateId: cand2.id },
       }),
     ]);
 
@@ -285,7 +288,6 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
   });
 
   await t.test('11. Two different voters submit votes concurrently with unique sequence numbers', async () => {
-    // Register v4 for concurrent test alongside v3
     const v4Email = `m7.v4.${Date.now()}@example.com`;
     const r4 = await request('/auth/register', {
       method: 'POST',
@@ -296,12 +298,14 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
         confirmPassword: password,
       },
     });
-    const v4Id = new mongoose.Types.ObjectId(r4.data.user.id);
+    const v4Id = r4.data.user.id;
     createdUserIds.push(v4Id);
-    await VoterEligibility.create({
-      electionId: elecActive._id,
-      voterId: v4Id,
-      eligibilityStatus: 'eligible',
+    await prisma.voterEligibility.create({
+      data: {
+        electionId: elecActive.id,
+        voterId: v4Id,
+        eligibilityStatus: 'eligible',
+      },
     });
     const l4 = await request('/auth/login', {
       method: 'POST',
@@ -312,21 +316,22 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
       request('/votes/submit', {
         method: 'POST',
         cookie: v3Cookie,
-        body: { electionId: elecActive._id, candidateId: cand1._id },
+        body: { electionId: elecActive.id, candidateId: cand1.id },
       }),
       request('/votes/submit', {
         method: 'POST',
         cookie: l4.cookie,
-        body: { electionId: elecActive._id, candidateId: cand2._id },
+        body: { electionId: elecActive.id, candidateId: cand2.id },
       }),
     ]);
 
     assert.equal(res3.status, 201);
     assert.equal(res4.status, 201);
 
-    const ballots = await Ballot.find({ electionId: elecActive._id })
-      .sort({ sequenceNumber: 1 })
-      .lean();
+    const ballots = await prisma.ballot.findMany({
+      where: { electionId: elecActive.id },
+      orderBy: { sequenceNumber: 'asc' },
+    });
     assert.equal(ballots.length, 4);
     assert.deepEqual(
       ballots.map((b) => b.sequenceNumber),
@@ -345,19 +350,21 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
         confirmPassword: password,
       },
     });
-    const v5Id = new mongoose.Types.ObjectId(r5.data.user.id);
+    const v5Id = r5.data.user.id;
     createdUserIds.push(v5Id);
-    await VoterEligibility.create({
-      electionId: elecActive._id,
-      voterId: v5Id,
-      eligibilityStatus: 'eligible',
+    await prisma.voterEligibility.create({
+      data: {
+        electionId: elecActive.id,
+        voterId: v5Id,
+        eligibilityStatus: 'eligible',
+      },
     });
 
-    const ballotCountBefore = await Ballot.countDocuments({ electionId: elecActive._id });
+    const ballotCountBefore = await prisma.ballot.count({ where: { electionId: elecActive.id } });
 
     await assert.rejects(
       () =>
-        voteService.submitVote(v5Id.toString(), elecActive._id.toString(), cand1._id.toString(), {
+        voteService.submitVote(v5Id, elecActive.id, cand1.id, {
           beforeBallotInsert: async () => {
             throw new Error('Simulated mid-transaction DB failure');
           },
@@ -365,31 +372,32 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
       /Simulated mid-transaction DB failure/
     );
 
-    const partAfter = await VoterParticipation.findOne({
-      electionId: elecActive._id,
-      voterId: v5Id,
+    const partAfter = await prisma.voterParticipation.findUnique({
+      where: {
+        electionId_voterId: { electionId: elecActive.id, voterId: v5Id },
+      },
     });
-    const ballotCountAfter = await Ballot.countDocuments({ electionId: elecActive._id });
+    const ballotCountAfter = await prisma.ballot.count({ where: { electionId: elecActive.id } });
 
     assert.equal(partAfter, null);
     assert.equal(ballotCountAfter, ballotCountBefore);
   });
 
   await t.test('14, 15 & 16. Verify privacy separation in DB and voter APIs', async () => {
-    const ballots = await Ballot.find({ electionId: elecActive._id }).lean();
+    const ballots = await prisma.ballot.findMany({ where: { electionId: elecActive.id } });
     for (const b of ballots) {
       assert.equal(b.voterId, undefined);
       assert.equal(b.email, undefined);
       assert.equal(b.fullName, undefined);
     }
 
-    const parts = await VoterParticipation.find({ electionId: elecActive._id }).lean();
+    const parts = await prisma.voterParticipation.findMany({ where: { electionId: elecActive.id } });
     for (const p of parts) {
       assert.equal(p.candidateId, undefined);
       assert.equal(p.ballotId, undefined);
     }
 
-    const detailsRes = await request(`/voter/elections/${elecActive._id}`, {
+    const detailsRes = await request(`/voter/elections/${elecActive.id}`, {
       cookie: v1Cookie,
     });
     assert.equal(detailsRes.status, 200);
@@ -397,4 +405,3 @@ test('Milestone 7 Secure Voting & Atomic Ballot Submission Scenarios', async (t)
     assert.equal(detailsRes.data.participation.candidateId, undefined);
   });
 });
-

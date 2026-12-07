@@ -1,23 +1,28 @@
-const Election = require('../models/Election');
-const Candidate = require('../models/Candidate');
-const User = require('../models/User');
-const AuditLog = require('../models/AuditLog');
+const { prisma } = require('../config/prisma');
 
 /**
  * Aggregates election counts by status, total candidates, registered voters, and recent audit activity.
  */
 async function getDashboardStats() {
   const [statusCounts, totalCandidates, totalRegisteredVoters, recentLogs] = await Promise.all([
-    Election.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
-    Candidate.countDocuments(),
-    User.countDocuments({ role: 'voter' }),
-    AuditLog.find({
-      entityType: { $in: ['Election', 'Candidate', 'User', 'VoterEligibility'] },
-    })
-      .sort({ createdAt: -1 })
-      .limit(8)
-      .populate('actorId', 'fullName email role')
-      .lean(),
+    prisma.election.groupBy({
+      by: ['status'],
+      _count: { _all: true },
+    }),
+    prisma.candidate.count(),
+    prisma.user.count({ where: { role: 'voter' } }),
+    prisma.auditLog.findMany({
+      where: {
+        entityType: { in: ['Election', 'Candidate', 'User', 'VoterEligibility'] },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 8,
+      include: {
+        actor: {
+          select: { fullName: true, email: true, role: true },
+        },
+      },
+    }),
   ]);
 
   const countsByStatus = {
@@ -30,18 +35,18 @@ async function getDashboardStats() {
 
   let totalElections = 0;
   for (const row of statusCounts) {
-    if (Object.prototype.hasOwnProperty.call(countsByStatus, row._id)) {
-      countsByStatus[row._id] = row.count;
+    if (Object.prototype.hasOwnProperty.call(countsByStatus, row.status)) {
+      countsByStatus[row.status] = row._count._all;
     }
-    totalElections += row.count;
+    totalElections += row._count._all;
   }
 
   const recentActivity = recentLogs.map((log) => ({
-    id: log._id.toString(),
+    id: log.id,
     action: log.action,
     entityType: log.entityType,
-    entityId: log.entityId ? log.entityId.toString() : null,
-    actorName: log.actorId?.fullName || 'System',
+    entityId: log.entityId || null,
+    actorName: log.actor?.fullName || 'System',
     details: log.details || {},
     createdAt: log.createdAt,
   }));
@@ -62,4 +67,3 @@ async function getDashboardStats() {
 module.exports = {
   getDashboardStats,
 };
-

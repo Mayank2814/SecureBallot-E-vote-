@@ -3,13 +3,9 @@ require('dotenv').config();
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const mongoose = require('mongoose');
 
 const app = require('../src/app');
-const User = require('../src/models/User');
-const Election = require('../src/models/Election');
-const Candidate = require('../src/models/Candidate');
-const AuditLog = require('../src/models/AuditLog');
+const { prisma } = require('../src/config/prisma');
 
 let server;
 let baseUrl;
@@ -41,7 +37,7 @@ async function request(path, { method = 'GET', body, cookie } = {}) {
 }
 
 test.before(async () => {
-  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
+  await prisma.$connect();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -54,20 +50,22 @@ test.before(async () => {
 
 test.after(async () => {
   if (createdElectionIds.length > 0) {
-    await Candidate.deleteMany({ electionId: { $in: createdElectionIds } });
-    await Election.deleteMany({ _id: { $in: createdElectionIds } });
-    await AuditLog.deleteMany({ entityId: { $in: createdElectionIds } });
+    await prisma.candidate.deleteMany({ where: { electionId: { in: createdElectionIds } } });
+    await prisma.election.deleteMany({ where: { id: { in: createdElectionIds } } });
+    await prisma.auditLog.deleteMany({ where: { entityId: { in: createdElectionIds } } });
   }
   if (createdUserIds.length > 0) {
-    await AuditLog.deleteMany({
-      $or: [{ actorId: { $in: createdUserIds } }, { entityId: { $in: createdUserIds } }],
+    await prisma.auditLog.deleteMany({
+      where: {
+        OR: [{ actorId: { in: createdUserIds } }, { entityId: { in: createdUserIds } }],
+      },
     });
-    await User.deleteMany({ _id: { $in: createdUserIds } });
+    await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
   }
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await mongoose.connection.close();
+  await prisma.$disconnect();
 });
 
 test('Milestone 5 Admin Dashboard & Election Management Scenarios', async (t) => {
@@ -84,7 +82,7 @@ test('Milestone 5 Admin Dashboard & Election Management Scenarios', async (t) =>
     },
   });
   assert.equal(regRes.status, 201);
-  createdUserIds.push(new mongoose.Types.ObjectId(regRes.data.user.id));
+  createdUserIds.push(regRes.data.user.id);
 
   const voterLogin = await request('/auth/login', {
     method: 'POST',
@@ -156,7 +154,7 @@ test('Milestone 5 Admin Dashboard & Election Management Scenarios', async (t) =>
     assert.equal(res.status, 201);
     assert.equal(res.data.election.status, 'draft');
     electionId = res.data.election._id;
-    createdElectionIds.push(new mongoose.Types.ObjectId(electionId));
+    createdElectionIds.push(electionId);
   });
 
   await t.test('4 & 5. Admin can view election lists with search and status filters', async () => {
@@ -267,9 +265,9 @@ test('Milestone 5 Admin Dashboard & Election Management Scenarios', async (t) =>
 
   await t.test('14. Dashboard statistics match database records', async () => {
     const [dbTotal, dbActive, dbCandidates, dashRes] = await Promise.all([
-      Election.countDocuments(),
-      Election.countDocuments({ status: 'active' }),
-      Candidate.countDocuments(),
+      prisma.election.count(),
+      prisma.election.count({ where: { status: 'active' } }),
+      prisma.candidate.count(),
       request('/admin/dashboard', { cookie: adminCookie }),
     ]);
 

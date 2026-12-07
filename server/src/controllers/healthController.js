@@ -4,8 +4,8 @@ const { getDatabaseStatus } = require('../config/db');
  * GET /api/health
  * Reports API server and MongoDB connection health.
  */
-function getHealthStatus(req, res) {
-  const database = getDatabaseStatus();
+async function getHealthStatus(req, res) {
+  const database = await getDatabaseStatus();
 
   res.status(200).json({
     success: true,

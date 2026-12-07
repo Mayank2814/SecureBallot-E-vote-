@@ -1,6 +1,6 @@
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-const User = require('../models/User');
+const { prisma } = require('../config/prisma');
 const { recordAuditEvent } = require('../services/auditService');
 const { registerSchema, loginSchema } = require('../validators/authValidator');
 const {
@@ -14,7 +14,7 @@ const BCRYPT_SALT_ROUNDS = 12;
 
 function formatSafeUser(user) {
   return {
-    id: user._id.toString(),
+    id: user.id,
     fullName: user.fullName,
     email: user.email,
     role: user.role,
@@ -40,7 +40,7 @@ async function register(req, res, next) {
 
     const { fullName, email, password } = parsed.data;
 
-    const existingUser = await User.findOne({ email });
+    const existingUser = await prisma.user.findUnique({ where: { email } });
     if (existingUser) {
       return res.status(409).json({
         success: false,
@@ -50,20 +50,22 @@ async function register(req, res, next) {
 
     const passwordHash = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
 
-    const user = await User.create({
-      fullName,
-      email,
-      passwordHash,
-      role: 'voter',
-      accountStatus: 'active',
+    const user = await prisma.user.create({
+      data: {
+        fullName,
+        email,
+        passwordHash,
+        role: 'voter',
+        accountStatus: 'active',
+      },
     });
 
     await recordAuditEvent({
-      actorId: user._id,
+      actorId: user.id,
       eventType: 'auth',
       action: 'USER_REGISTERED',
       entityType: 'User',
-      entityId: user._id,
+      entityId: user.id,
       status: 'success',
       details: { role: 'voter' },
     });
@@ -95,7 +97,7 @@ async function login(req, res, next) {
 
     const { email, password } = parsed.data;
 
-    const user = await User.findOne({ email }).select('+passwordHash');
+    const user = await prisma.user.findUnique({ where: { email } });
     if (!user) {
       await recordAuditEvent({
         actorId: null,
@@ -114,11 +116,11 @@ async function login(req, res, next) {
     const passwordMatches = await bcrypt.compare(password, user.passwordHash);
     if (!passwordMatches) {
       await recordAuditEvent({
-        actorId: user._id,
+        actorId: user.id,
         eventType: 'auth',
         action: 'USER_LOGIN_FAILED',
         entityType: 'User',
-        entityId: user._id,
+        entityId: user.id,
         status: 'failure',
         details: { reason: 'invalid_password' },
       });
@@ -130,11 +132,11 @@ async function login(req, res, next) {
 
     if (user.accountStatus !== 'active') {
       await recordAuditEvent({
-        actorId: user._id,
+        actorId: user.id,
         eventType: 'auth',
         action: 'USER_LOGIN_FAILED',
         entityType: 'User',
-        entityId: user._id,
+        entityId: user.id,
         status: 'failure',
         details: { reason: 'inactive_account' },
       });
@@ -145,7 +147,7 @@ async function login(req, res, next) {
     }
 
     const token = jwt.sign(
-      { sub: user._id.toString(), role: user.role },
+      { sub: user.id, role: user.role },
       getJwtSecret(),
       { expiresIn: getJwtExpiresIn() }
     );
@@ -153,11 +155,11 @@ async function login(req, res, next) {
     res.cookie(getCookieName(), token, getCookieOptions());
 
     await recordAuditEvent({
-      actorId: user._id,
+      actorId: user.id,
       eventType: 'auth',
       action: 'USER_LOGIN',
       entityType: 'User',
-      entityId: user._id,
+      entityId: user.id,
       status: 'success',
       details: { role: user.role },
     });
